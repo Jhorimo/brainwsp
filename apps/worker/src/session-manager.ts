@@ -32,6 +32,7 @@ import { CallHandler } from './call-handler.js';
 import { aBuffer, descifrarEdicion, sinDispositivo } from './secret-edit.js';
 import type { RealtimePublisher } from './realtime.js';
 import { uploadBuffer } from './storage.js';
+import { backfillEnabledFor, inBackfillWindow, parseHistoryBackfillConfig } from './history-backfill.js';
 import { downloadPlainMedia, failureMeta, hasMediaKey, isNewsletterJid, mediaNode, type MediaFailureMeta } from './media-recovery.js';
 
 const LEASE_TTL_MS = 30_000;
@@ -370,6 +371,28 @@ export class SessionManager {
       }
     });
 
+    // Recuperación puntual de un hueco (ver history-backfill.ts): al volver a vincular por QR,
+    // WhatsApp manda el historial reciente; solo se guardan los mensajes de la ventana
+    // configurada y en chats que ya existen. Sin las variables HISTORY_BACKFILL_* no hace nada.
+    socket.ev.on('messaging-history.set', async ({ messages, syncType, chunkOrder }) => {
+      const backfill = parseHistoryBackfillConfig(process.env);
+      if (!backfillEnabledFor(backfill, instanceId)) return;
+      const summary = { instanceId, syncType, chunkOrder, received: messages.length, inWindow: 0, inserted: 0, skippedNoConversation: 0, alreadyExisted: 0 };
+      for (const message of messages) {
+        if (!message.message || message.key.remoteJid === 'status@broadcast') continue;
+        if (!inBackfillWindow(backfill, message.messageTimestamp)) continue;
+        summary.inWindow += 1;
+        const result = await this.persistIncoming(instanceId, message, socket, { backfill: true }).catch((error) => {
+          childLogger.error({ err: error, messageId: message.key.id }, 'history backfill: failed to persist message');
+          return undefined;
+        });
+        if (result === 'inserted') summary.inserted += 1;
+        else if (result === 'no-conversation') summary.skippedNoConversation += 1;
+        else if (result === 'exists') summary.alreadyExisted += 1;
+      }
+      childLogger.info(summary, 'history backfill chunk');
+    });
+
     // Llamadas de WhatsApp entrantes: aviso flotante en el panel (ver call-handler.ts).
     socket.ev.on('call', (events) => {
       void this.calls.handleEvents(instanceId, events);
@@ -532,7 +555,15 @@ export class SessionManager {
     await this.redis.quit();
   }
 
-  private async persistIncoming(instanceId: string, message: WAMessage, socket: WASocket) {
+  // `backfill`: recuperación de historial (ver history-backfill.ts). Guarda el mensaje con su
+  // hora real y nada más: sin no leídos, prospecto, bot, anuncio ni aviso en tiempo real, y
+  // solo en conversaciones que ya existen (no crea chats ni contactos nuevos).
+  private async persistIncoming(
+    instanceId: string,
+    message: WAMessage,
+    socket: WASocket,
+    opts?: { backfill?: boolean },
+  ): Promise<'inserted' | 'exists' | 'no-conversation' | undefined> {
     if (!message.key.remoteJid || !message.key.id || !message.message) return;
     // `fromMe` en un `notify` = lo escribió alguien desde el teléfono de la línea (u otro
     // dispositivo vinculado). Antes se descartaba y el panel no mostraba esos mensajes. Lo que
@@ -605,9 +636,9 @@ export class SessionManager {
       where: { instanceId_waMessageId: { instanceId, waMessageId: message.key.id } },
       select: { id: true },
     });
-    if (alreadyStored) return;
+    if (alreadyStored) return 'exists';
     const sentAtMs = Number(message.messageTimestamp || 0) * 1000;
-    if (fromMe && Date.now() - sentAtMs < 60_000) {
+    if (!opts?.backfill && fromMe && Date.now() - sentAtMs < 60_000) {
       // Solo para mensajes recientes (los atrasados de una reconexión no pueden ser un envío
       // en curso, y esperar por cada uno frenaría la cola de entrantes).
       // Por si es el eco de un envío del panel que el outbound-worker aún no terminó de guardar
@@ -705,6 +736,17 @@ export class SessionManager {
     // Un contacto guardado como @lid también se queda con su número: así lo encuentran el
     // "nuevo chat" del panel y la API, que buscan por teléfono.
     const phone = jidToPhone(identityJid) || (altPhoneJid ? jidToPhone(altPhoneJid) : null);
+    if (opts?.backfill) {
+      // Solo chats que ya existen: si no hay contacto o conversación, se omite sin crear nada.
+      const known = await this.prisma.contact.findUnique({
+        where: { companyId_waId: { companyId: instance.companyId, waId: identityJid } },
+        select: { id: true },
+      });
+      const knownConversation = known
+        ? await this.prisma.conversation.findUnique({ where: { instanceId_contactId: { instanceId, contactId: known.id } }, select: { id: true } })
+        : null;
+      if (!knownConversation) return 'no-conversation';
+    }
     const contact = await this.prisma.contact.upsert({
       where: { companyId_waId: { companyId: instance.companyId, waId: identityJid } },
       update: isGroup
@@ -764,7 +806,14 @@ export class SessionManager {
       ]);
     }
 
-    const conversation = existingConversation
+    const backfillTs = new Date(sentAtMs);
+    if (opts?.backfill && !existingConversation) return 'no-conversation';
+    const conversation = opts?.backfill && existingConversation
+      ? // Mensaje viejo: lastMessageAt solo avanza si este es más reciente; no suma no leídos.
+        await this.prisma.conversation
+          .updateMany({ where: { id: existingConversation.id, lastMessageAt: { lt: backfillTs } }, data: { lastMessageAt: backfillTs } })
+          .then(() => this.prisma.conversation.findUniqueOrThrow({ where: { id: existingConversation.id } }))
+      : existingConversation
       ? await this.prisma.conversation.update({
           where: { id: existingConversation.id },
           // Como WhatsApp con "Mantener los chats archivados": un mensaje nuevo NO desarchiva el
@@ -813,7 +862,7 @@ export class SessionManager {
     // Mensaje que llega de un anuncio: se registra para poder verificar el origen en producción.
     // Además queda como origen del chat (Conversation.ad*), que es lo que agrupa el dashboard.
     const ad = content.metadata?.ad as AdContext | undefined;
-    if (ad) {
+    if (ad && !opts?.backfill) {
       this.logger.info({ instanceId, waMessageId: message.key.id, ad }, 'mensaje con origen de anuncio');
       if (ad.sourceType === 'ad' || ad.sourceUrl) {
         await this.prisma.conversation.update({
@@ -880,7 +929,7 @@ export class SessionManager {
         direction: fromMe ? MessageDirection.OUTBOUND : MessageDirection.INBOUND,
         type: content.type,
         status: fromMe ? MessageStatus.SENT : MessageStatus.RECEIVED,
-        ...(fromMe ? { sentAt: new Date() } : {}),
+        ...(opts?.backfill ? { sentAt: backfillTs, createdAt: backfillTs } : fromMe ? { sentAt: new Date() } : {}),
         body: content.body,
         caption: content.caption,
         fileName: content.fileName,
@@ -905,6 +954,7 @@ export class SessionManager {
         quotedMessage: { select: { id: true, type: true, body: true, caption: true, fileName: true, direction: true, author: { select: { id: true, name: true, pushName: true } } } },
       },
     });
+    if (opts?.backfill) return 'inserted';
 
     const realtimeConversation = await this.prisma.conversation.findUnique({
       where: { id: conversation.id },
