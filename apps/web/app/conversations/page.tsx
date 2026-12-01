@@ -1,6 +1,6 @@
 'use client';
 
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type ReactNode, type SyntheticEvent } from 'react';
+import { Fragment, memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ClipboardEvent, type DragEvent, type ReactNode, type SyntheticEvent } from 'react';
 import { createPortal } from 'react-dom';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
@@ -307,6 +307,21 @@ function statusIcon(status: string) {
 const STATUS_RANK: Record<string, number> = { QUEUED: 0, PROCESSING: 0, SENT: 1, DELIVERED: 2, READ: 3 };
 function statusUpgrade(current: string, next: string) {
   return next === 'FAILED' || (STATUS_RANK[next] ?? 0) > (STATUS_RANK[current] ?? 0);
+}
+// Mensaje de texto que el agente ya envió pero el servidor todavía no confirmó (se muestra al
+// instante con el reloj, como WhatsApp). Su id es local hasta que llega el real.
+const TEMP_PREFIX = 'tmp-';
+const isTempMessage = (id: string) => id.startsWith(TEMP_PREFIX);
+// El servidor puede firmar el texto con el nombre del agente ("*Ana:*\n..."), así que el
+// mensaje real termina con lo que se escribió.
+const matchesTemp = (temp: Message, real: Message) =>
+  isTempMessage(temp.id) && temp.status !== 'FAILED' && !!temp.body && !!real.body
+  && (real.body === temp.body || real.body.endsWith(`\n${temp.body}`));
+// Cambia el temporal por el real en su mismo lugar (o lo quita si el real ya llegó por socket).
+function replaceTemp(current: Message[], tempId: string, real: Message) {
+  return current.some((item) => item.id === real.id)
+    ? current.filter((item) => item.id !== tempId)
+    : current.map((item) => (item.id === tempId ? real : item));
 }
 // Fechas estilo WhatsApp. Los días se comparan por fecha calendario LOCAL (no por 24 h
 // transcurridas), así "Ayer" es el día anterior aunque hayan pasado menos de 24 horas.
@@ -616,7 +631,7 @@ const MessageList = memo(function MessageList({ messages, events, selectMode, se
                         onClick={(e) => e.stopPropagation()}
                       />
                     )}
-                    {!selectMode && (
+                    {!selectMode && !isTempMessage(message.id) && (
                       <>
                         <button className="message-menu-trigger" onClick={(e) => api.toggleMessageMenu(e, message.id)} title="Más opciones"><ChevronDown size={13} /></button>
                         <button className="message-react-trigger" onClick={(e) => api.toggleReactionMenu(e, message.id)} title="Reaccionar"><Smile size={13} /></button>
@@ -842,6 +857,7 @@ export default function ConversationsPage() {
   const [chatEvents, setChatEvents] = useState<ChatEvent[]>([]);
   const resendFailedMessage = async (message: Message) => {
     if (!selectedId) return;
+    if (isTempMessage(message.id)) { retryQueuedText(message.id); return; }
     setResendingIds((current) => new Set(current).add(message.id));
     try {
       const updated = await apiFetch<Message>(`/conversations/${selectedId}/messages/${message.id}/resend`, { method: 'POST' });
@@ -1093,7 +1109,9 @@ export default function ConversationsPage() {
         const first = list[0].createdAt;
         const older = current.filter((m) => !ids.has(m.id) && m.createdAt < first);
         if (older.length) prevMsgCountRef.current += older.length;
-        return older.length ? [...older, ...list] : list;
+        // Los textos que todavía se están enviando (o fallaron) siguen visibles al final.
+        const temps = current.filter((m) => isTempMessage(m.id) && !list.some((real) => matchesTemp(m, real)));
+        return [...older, ...list, ...temps];
       });
       setConversations((current) => current.map((item) => item.id === conversationId ? { ...item, unreadCount: 0 } : item));
       // Un chat recién creado ("Nuevo chat") se carga con el primer mensaje todavía en cola, y el
@@ -1298,7 +1316,12 @@ export default function ConversationsPage() {
         return sortConversations([next, ...current.filter((item) => item.id !== next.id)]);
       });
       if (selectedIdRef.current === event.conversation.id) {
-        setMessages((current) => current.some((item) => item.id === event.message.id) ? current : [...current, event.message]);
+        setMessages((current) => {
+          if (current.some((item) => item.id === event.message.id)) return current;
+          // Llegó por socket antes que la respuesta del envío: ocupa el lugar de su temporal.
+          const temp = event.message.direction === 'OUTBOUND' ? current.find((item) => matchesTemp(item, event.message)) : undefined;
+          return temp ? replaceTemp(current, temp.id, event.message) : [...current, event.message];
+        });
         // El servidor incrementa `unreadCount` en todo mensaje entrante y solo `messages()`
         // lo reseteaba, así que hasta ahora el contador se limpiaba de rebote al recargar
         // el hilo. Sin esa recarga hay que marcarlo explícitamente, o el chat que el agente
@@ -1580,7 +1603,15 @@ export default function ConversationsPage() {
   // Borrador por chat: lo escrito (y las menciones) queda con la conversación donde se escribió.
   // Al cambiar de chat se guarda el texto del anterior y se carga el del nuevo (o vacío).
   const textRef = useRef('');
-  textRef.current = text;
+  // La caja de texto no es controlada: cada tecla se pinta al instante en el textarea y en
+  // textRef, y el estado `text` (que redibuja toda la página) se actualiza como transición, que
+  // React puede posponer sin frenar el tecleo. Todo cambio hecho por código pasa por aquí.
+  const setComposerText = useCallback((value: string) => {
+    textRef.current = value;
+    const el = textareaRef.current;
+    if (el && el.value !== value) el.value = value;
+    setText(value);
+  }, []);
   const draftsRef = useRef<Map<string, { text: string; mentions: { contactId: string; label: string }[] }>>(new Map());
   const draftOwnerRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1592,7 +1623,7 @@ export default function ConversationsPage() {
     draftOwnerRef.current = selectedId;
     const draft = selectedId ? draftsRef.current.get(selectedId) : undefined;
     mentionsRef.current = draft ? draft.mentions : [];
-    setText(draft ? draft.text : '');
+    setComposerText(draft ? draft.text : '');
   }, [selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setQrAutocompleteOpen(false); setMentionQuery(null); resetQuickReplyForm(); setShowQuickReplyTray(false); lastQuickReplyRef.current = null; setReplyToMessage(null); setSelectMode(false); setSelectedMessageIds(new Set()); clearPendingFiles(); }, [selectedId]);
 
@@ -1893,11 +1924,12 @@ export default function ConversationsPage() {
 
   const insertEmoji = (data: EmojiClickData) => {
     const textarea = textareaRef.current;
-    if (!textarea) { setText((current) => current + data.emoji); return; }
+    const text = textRef.current;
+    if (!textarea) { setComposerText(text + data.emoji); return; }
     const start = textarea.selectionStart ?? text.length;
     const end = textarea.selectionEnd ?? text.length;
     const next = text.slice(0, start) + data.emoji + text.slice(end);
-    setText(next);
+    setComposerText(next);
     requestAnimationFrame(() => {
       textarea.focus();
       const caret = start + data.emoji.length;
@@ -1908,7 +1940,7 @@ export default function ConversationsPage() {
   // Tras un envío asíncrono el usuario pudo cambiar de chat: solo se toca el compositor y la lista
   // de mensajes si seguimos en el chat donde se envió; si no, se descarta su borrador guardado.
   const clearDraftOf = (chatId: string) => {
-    if (selectedIdRef.current === chatId) setText('');
+    if (selectedIdRef.current === chatId) setComposerText('');
     else draftsRef.current.delete(chatId);
   };
 
@@ -1943,7 +1975,7 @@ export default function ConversationsPage() {
     if (!selectedId || sending || items.length === 0) return;
     const chatId = selectedId;
     setSending(true);
-    let caption = expandirRespuestasRapidas(text).texto.trim();
+    let caption = expandirRespuestasRapidas(textRef.current).texto.trim();
     let quotedMessageId = replyToMessage?.id;
     const failed: string[] = [];
     let firstError = '';
@@ -2019,7 +2051,7 @@ export default function ConversationsPage() {
   // Escobita del compositor: borra texto, adjuntos y menciones de una vez, para cambiar de
   // respuesta rápida sin quitar archivo por archivo. La cita ("Responder") se mantiene.
   const clearComposer = () => {
-    setText('');
+    setComposerText('');
     mentionsRef.current = [];
     clearPendingFiles();
     setQrAutocompleteOpen(false);
@@ -2029,14 +2061,53 @@ export default function ConversationsPage() {
     requestAnimationFrame(() => textareaRef.current?.focus());
   };
 
+  // Cola de envío por chat: Enter nunca se bloquea esperando al servidor. Cada texto aparece al
+  // instante (reloj) y se manda en orden, uno tras otro; antes, un Enter durante un envío en
+  // curso no hacía nada y lo siguiente que se escribía se pegaba al texto anterior.
+  const sendQueuesRef = useRef<Map<string, Promise<void>>>(new Map());
+  const queuedTextsRef = useRef<Map<string, { chatId: string; body: string; quotedMessageId?: string; mentions: { contactId: string; label: string }[] }>>(new Map());
+  const postQueuedText = (tempId: string) => {
+    const job = queuedTextsRef.current.get(tempId);
+    if (!job) return;
+    const previous = sendQueuesRef.current.get(job.chatId) ?? Promise.resolve();
+    const next = previous.then(async () => {
+      try {
+        const created = await apiFetch<Message>(`/conversations/${job.chatId}/messages`, { method: 'POST', body: JSON.stringify({ message: job.body, quotedMessageId: job.quotedMessageId, ...(job.mentions.length ? { mentions: job.mentions } : {}) }) });
+        queuedTextsRef.current.delete(tempId);
+        if (selectedIdRef.current === job.chatId) setMessages((current) => replaceTemp(current, tempId, created));
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : 'No se pudo enviar el mensaje';
+        if (selectedIdRef.current === job.chatId) {
+          // Queda en el chat marcado en rojo con "Reenviar"; nunca vuelve a la caja de texto.
+          setMessages((current) => current.map((item) => (item.id === tempId ? { ...item, status: 'FAILED', error: reason } : item)));
+        } else {
+          // Ya cambió de chat: el texto fallido vuelve al borrador de SU chat para no perderlo.
+          queuedTextsRef.current.delete(tempId);
+          const draft = draftsRef.current.get(job.chatId);
+          draftsRef.current.set(job.chatId, { text: draft?.text ? `${draft.text}\n${job.body}` : job.body, mentions: draft?.mentions ?? [] });
+          setError(reason);
+        }
+      }
+    });
+    sendQueuesRef.current.set(job.chatId, next);
+    void next.finally(() => { if (sendQueuesRef.current.get(job.chatId) === next) sendQueuesRef.current.delete(job.chatId); });
+  };
+  const retryQueuedText = (tempId: string) => {
+    if (!queuedTextsRef.current.has(tempId)) return;
+    setMessages((current) => current.map((item) => (item.id === tempId ? { ...item, status: 'QUEUED', error: null } : item)));
+    postQueuedText(tempId);
+  };
+
   const send = async () => {
-    if (!selectedId || sending) return;
+    if (!selectedId) return;
     stopTyping();
     lastQuickReplyRef.current = null;
-    if (pendingFiles.length > 0) { await sendPendingFiles(); return; }
+    if (pendingFiles.length > 0) { if (!sending) await sendPendingFiles(); return; }
+    const text = textRef.current;
     if (!text.trim()) return;
     const { texto: expandido, conMedia } = expandirRespuestasRapidas(text);
     if (conMedia) {
+      if (sending) return;
       const qr = conMedia as QuickReply;
       setQrSendingId(qr.id);
       try {
@@ -2054,22 +2125,19 @@ export default function ConversationsPage() {
     const mentions = mentionsRef.current.filter((m) => body.includes(m.label));
     const quotedMessage = replyToMessage;
     const chatId = selectedId;
-    setText('');
+    const tempId = `${TEMP_PREFIX}${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    setComposerText('');
     setReplyToMessage(null);
-    setSending(true);
-    try {
-      const created = await apiFetch<Message>(`/conversations/${chatId}/messages`, { method: 'POST', body: JSON.stringify({ message: body, quotedMessageId: quotedMessage?.id, ...(mentions.length ? { mentions } : {}) }) });
-      if (selectedIdRef.current === chatId) {
-        mentionsRef.current = [];
-        setMessages((current) => current.some((item) => item.id === created.id) ? current : [...current, created]);
-      }
-      void loadConversations();
-    } catch (err) {
-      // Si el usuario ya cambió de chat, el texto fallido vuelve al borrador de SU chat, no al actual.
-      if (selectedIdRef.current === chatId) { setText(body); setReplyToMessage(quotedMessage); }
-      else draftsRef.current.set(chatId, { text: body, mentions: [] });
-      setError(err instanceof Error ? err.message : 'No se pudo enviar el mensaje');
-    } finally { setSending(false); }
+    mentionsRef.current = [];
+    const temp: Message = {
+      id: tempId, type: 'TEXT', direction: 'OUTBOUND', status: 'QUEUED', body, createdAt: new Date().toISOString(),
+      pinned: false, starred: false, quotedMessageId: quotedMessage?.id ?? null,
+      quotedMessage: quotedMessage ? { id: quotedMessage.id, type: quotedMessage.type, body: quotedMessage.body, caption: quotedMessage.caption, fileName: quotedMessage.fileName, direction: quotedMessage.direction, author: quotedMessage.author } : null,
+    };
+    setMessages((current) => [...current, temp]);
+    // La bandeja se actualiza sola con el aviso en vivo del mensaje; ya no se recarga entera.
+    queuedTextsRef.current.set(tempId, { chatId, body, quotedMessageId: quotedMessage?.id, mentions });
+    postQueuedText(tempId);
   };
 
   const startRecording = async () => {
@@ -2532,13 +2600,14 @@ export default function ConversationsPage() {
 
   const applyMention = (contact: Contact) => {
     const textarea = textareaRef.current;
+    const text = textRef.current;
     const caret = textarea?.selectionStart ?? text.length;
     const token = findAtToken(text, caret);
     if (!token) { setMentionQuery(null); return; }
     const label = `@${displayName(contact)}`;
     const antes = text.slice(0, token.start) + label + ' ';
     const despues = text.slice(caret).replace(/^ /, '');
-    setText(antes + despues);
+    setComposerText(antes + despues);
     if (!mentionsRef.current.some((m) => m.contactId === contact.id)) mentionsRef.current.push({ contactId: contact.id, label });
     setMentionQuery(null);
     requestAnimationFrame(() => {
@@ -2549,9 +2618,16 @@ export default function ConversationsPage() {
 
   const onComposerTextChange = (e: ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
-    setText(value);
-    if (value.trim()) notifyTyping(); else stopTyping();
     const caret = e.target.selectionStart ?? value.length;
+    textRef.current = value;
+    if (value.trim()) notifyTyping(); else stopTyping();
+    startTransition(() => updateComposerState(value, caret));
+  };
+  const updateComposerState = (value: string, caret: number) => {
+    // La página solo necesita saber si la caja está vacía o no (botón enviar/micrófono, limpiar):
+    // devolver el mismo estado evita redibujar toda la página en cada tecla. El texto real
+    // siempre está en textRef / el textarea.
+    setText((prev) => (!!prev.trim() === !!value.trim() ? prev : value));
     if (syncMention(value, caret)) { setQrAutocompleteOpen(false); return; }
     const token = findSlashToken(value, caret);
     // Primero los atajos que empiezan con lo escrito; después los que lo tienen en el título o el texto.
@@ -2573,6 +2649,7 @@ export default function ConversationsPage() {
 
   const applyQuickReplyAutocomplete = (qr: QuickReply) => {
     const textarea = textareaRef.current;
+    const text = textRef.current;
     const caret = textarea?.selectionStart ?? text.length;
     const token = findSlashToken(text, caret);
     let start = token ? token.start : caret;
@@ -2607,14 +2684,14 @@ export default function ConversationsPage() {
 
     if (qr.mediaUrl) {
       const chatAtStart = selectedIdRef.current;
-      setText(sinToken);
+      setComposerText(sinToken);
       setQrSendingId(qr.id);
       fetchQuickReplyFiles(qr)
         .then((files) => {
           if (selectedIdRef.current !== chatAtStart) return;
           const fileIds = attachFiles(files);
           lastQuickReplyRef.current = { content, fileIds };
-          setText(conContenido);
+          setComposerText(conContenido);
           focusAfter();
         })
         .catch((err) => setError(err instanceof Error ? err.message : 'No se pudo cargar el archivo de la respuesta rápida'))
@@ -2622,7 +2699,7 @@ export default function ConversationsPage() {
       return;
     }
 
-    setText(conContenido);
+    setComposerText(conContenido);
     focusAfter();
   };
 
@@ -3536,7 +3613,7 @@ export default function ConversationsPage() {
                     ref={textareaRef}
                     rows={1}
                     placeholder={pendingFiles.length > 1 ? 'Mensaje para el primer archivo (opcional)...' : pendingFiles.length === 1 ? 'Agrega un mensaje (opcional)...' : 'Escribe un mensaje ("/" respuestas, "@" mencionar)'}
-                    value={text}
+                    defaultValue={textRef.current}
                     onChange={onComposerTextChange}
                     onSelect={(e) => { const t = e.currentTarget; syncMention(t.value, t.selectionStart ?? t.value.length); }}
                     onBlur={() => setMentionQuery(null)}
@@ -3568,7 +3645,7 @@ export default function ConversationsPage() {
               ) : recording ? (
                 <button className="send-button" onClick={() => stopRecording(true)} title="Enviar nota de voz"><Square size={15} /></button>
               ) : (
-                <button className="send-button" disabled={sending} onClick={() => void send()}><Send size={17} /></button>
+                <button className="send-button" disabled={sending && pendingFiles.length > 0} onClick={() => void send()}><Send size={17} /></button>
               )}
             </div>
             </>}
