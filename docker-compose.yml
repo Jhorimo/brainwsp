@@ -112,6 +112,9 @@ services:
     build:
       context: .
       dockerfile: apps/worker/Dockerfile
+    # Sin esto, si el worker sale (caída o reinicio del vigilante de saturación) queda apagado y
+    # todas las líneas de WhatsApp siguen caídas hasta que alguien lo levante a mano.
+    restart: unless-stopped
     env_file: .env
     environment:
       DATABASE_URL: postgresql://brainwsp:brainwsp@postgres:5432/brainwsp?schema=public

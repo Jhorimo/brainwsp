@@ -8,6 +8,7 @@ import { SessionManager } from './session-manager.js';
 import { OutboundWorker } from './outbound-worker.js';
 import { CommandWorker } from './command-worker.js';
 import { ensureBucket } from './storage.js';
+import { startWatchdog } from './watchdog.js';
 
 const realtime = new RealtimePublisher();
 const outboundQueueConnection = new IORedis(config.redisUrl, { maxRetriesPerRequest: null });
@@ -20,6 +21,7 @@ async function start() {
   await prisma.$connect();
   await ensureBucket();
   await sessions.bootstrap();
+  startWatchdog(logger, (reason) => void shutdown(reason, 1));
   logger.info('BrainWSP worker ready');
 }
 
@@ -28,7 +30,7 @@ async function start() {
 const SHUTDOWN_DEADLINE_MS = 50_000;
 let shuttingDown = false;
 
-async function shutdown(signal: string) {
+async function shutdown(signal: string, exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
   logger.info({ signal }, 'shutting down worker');
@@ -42,7 +44,7 @@ async function shutdown(signal: string) {
   await Promise.allSettled([outboundQueue.close(), outboundQueueConnection.quit()]);
   await prisma.$disconnect();
   logger.info('worker stopped cleanly');
-  process.exit(0);
+  process.exit(exitCode);
 }
 
 process.on('SIGTERM', () => void shutdown('SIGTERM'));

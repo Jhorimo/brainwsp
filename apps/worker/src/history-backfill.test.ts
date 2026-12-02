@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { backfillEnabledFor, inBackfillWindow, messageTimestampMs, parseHistoryBackfillConfig } from './history-backfill.js';
+import { AUTO_BACKFILL_MAX_MS, autoBackfillWindow } from './history-backfill.js';
 
 const env = {
   HISTORY_BACKFILL_INSTANCE_IDS: ' abc , def,',
@@ -33,4 +34,19 @@ test('filtra por ventana', () => {
   assert.equal(inBackfillWindow(config, null), false);
   assert.equal(inBackfillWindow(config, { toString: () => String(s('2026-12-01T15:00:00Z')) }), true);
   assert.equal(messageTimestampMs(10), 10_000);
+});
+
+const now = Date.parse('2026-12-02T15:10:00Z');
+
+test('autoBackfillWindow: sin mensajes guardados (vínculo nuevo) no rellena', () => {
+  assert.equal(autoBackfillWindow(null, now), null);
+});
+
+test('autoBackfillWindow: rellena desde el último mensaje (con margen) hasta conectar', () => {
+  const last = Date.parse('2026-12-02T15:00:00Z');
+  assert.deepEqual(autoBackfillWindow(last, now), { fromMs: last - 5 * 60_000, toMs: now });
+});
+
+test('autoBackfillWindow: no va más atrás de 7 días', () => {
+  assert.equal(autoBackfillWindow(now - 30 * 86_400_000, now)?.fromMs, now - AUTO_BACKFILL_MAX_MS);
 });

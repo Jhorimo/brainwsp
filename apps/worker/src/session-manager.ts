@@ -32,7 +32,7 @@ import { CallHandler } from './call-handler.js';
 import { aBuffer, descifrarEdicion, sinDispositivo } from './secret-edit.js';
 import type { RealtimePublisher } from './realtime.js';
 import { uploadBuffer } from './storage.js';
-import { backfillEnabledFor, inBackfillWindow, parseHistoryBackfillConfig } from './history-backfill.js';
+import { autoBackfillEnabled, autoBackfillWindow, backfillEnabledFor, inBackfillWindow, parseHistoryBackfillConfig, type HistoryBackfillConfig } from './history-backfill.js';
 import { downloadPlainMedia, failureMeta, hasMediaKey, isNewsletterJid, mediaNode, type MediaFailureMeta } from './media-recovery.js';
 
 const LEASE_TTL_MS = 30_000;
@@ -81,6 +81,8 @@ export class SessionManager {
   private readonly leaseTimers = new Map<string, NodeJS.Timeout>();
   private readonly manualStops = new Set<string>();
   private readonly leaseLost = new Set<string>();
+  // Hueco a rellenar con el historial de WhatsApp, calculado al conectar (ver history-backfill.ts).
+  private readonly autoBackfill = new Map<string, { fromMs: number; toMs: number }>();
   private readonly redis = new IORedis(config.redisUrl, { maxRetriesPerRequest: null });
   private readonly avatarRefreshTimer: NodeJS.Timeout;
   private readonly mediaRecoveryTimer: NodeJS.Timeout;
@@ -206,6 +208,14 @@ export class SessionManager {
     }
     await this.setInstanceState(instanceId, InstanceStatus.CONNECTING, { lastError: null });
     const childLogger = this.logger.child({ instanceId });
+    // Se toma ANTES de abrir el socket: después ya entran mensajes nuevos y el último guardado
+    // dejaría de marcar dónde empezó el hueco.
+    this.autoBackfill.delete(instanceId);
+    if (autoBackfillEnabled(process.env)) {
+      const last = await this.prisma.message.findFirst({ where: { instanceId }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
+      const window = autoBackfillWindow(last?.createdAt.getTime() ?? null, Date.now());
+      if (window) this.autoBackfill.set(instanceId, window);
+    }
     // Baileys registra en "info" cada notificación de historial con el payload completo (cientos de
     // KB por línea) y cada reintento de QR: llenaba el disco. Para Baileys solo se guarda warn+.
     const baileysLogger = this.logger.child({ instanceId }, { level: 'warn' });
@@ -375,8 +385,12 @@ export class SessionManager {
     // WhatsApp manda el historial reciente; solo se guardan los mensajes de la ventana
     // configurada y en chats que ya existen. Sin las variables HISTORY_BACKFILL_* no hace nada.
     socket.ev.on('messaging-history.set', async ({ messages, syncType, chunkOrder }) => {
-      const backfill = parseHistoryBackfillConfig(process.env);
-      if (!backfillEnabledFor(backfill, instanceId)) return;
+      const manual = parseHistoryBackfillConfig(process.env);
+      const auto = this.autoBackfill.get(instanceId);
+      const backfill: HistoryBackfillConfig | null = backfillEnabledFor(manual, instanceId)
+        ? manual
+        : auto ? { instanceIds: new Set([instanceId]), ...auto } : null;
+      if (!backfill) return;
       const summary = { instanceId, syncType, chunkOrder, received: messages.length, inWindow: 0, inserted: 0, skippedNoConversation: 0, alreadyExisted: 0 };
       for (const message of messages) {
         if (!message.message || message.key.remoteJid === 'status@broadcast') continue;
