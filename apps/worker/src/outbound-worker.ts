@@ -1,5 +1,5 @@
 import { MessageDirection, MessageStatus, MessageType, type PrismaClient } from '@prisma/client';
-import { BufferJSON, proto, type WAMessage } from '@whiskeysockets/baileys';
+import { BufferJSON, isJidGroup, proto, type WAMessage } from '@whiskeysockets/baileys';
 import { DelayedError, UnrecoverableError, Worker, type Job, type Queue } from 'bullmq';
 import { Redis as IORedis } from 'ioredis';
 import type { Logger } from 'pino';
@@ -59,7 +59,7 @@ export class OutboundWorker {
     const { messageId } = job.data as { messageId: string };
     const message = await this.prisma.message.findUnique({
       where: { id: messageId },
-      include: { contact: true, instance: true, quotedMessage: { include: { contact: true } } },
+      include: { contact: true, instance: true, quotedMessage: { include: { contact: true, author: { select: { waId: true } } } } },
     });
     if (!message) return;
     if (message.status === MessageStatus.SENT || message.status === MessageStatus.DELIVERED || message.status === MessageStatus.READ) return;
@@ -134,11 +134,20 @@ export class OutboundWorker {
       if (message.quotedMessage) {
         const rawContent = (message.quotedMessage.metadata as { rawContent?: string } | null)?.rawContent;
         if (rawContent) {
+          const remoteJid = message.quotedMessage.contact.waId;
+          const fromMe = message.quotedMessage.direction === 'OUTBOUND';
           quoted = {
             key: {
               id: message.quotedMessage.waMessageId,
-              remoteJid: message.quotedMessage.contact.waId,
-              fromMe: message.quotedMessage.direction === 'OUTBOUND',
+              remoteJid,
+              fromMe,
+              // En un grupo la cita DEBE decir quién escribió el mensaje citado. Sin esto Baileys
+              // pone el id del grupo como autor y WhatsApp acepta el envío (✓) pero lo descarta
+              // en silencio: no llegaba ni al propio teléfono (2026-12-02, respuestas en grupos).
+              // (Si la cita es nuestra, Baileys ya pone nuestro propio id.)
+              ...(isJidGroup(remoteJid) && !fromMe && message.quotedMessage.author?.waId
+                ? { participant: message.quotedMessage.author.waId }
+                : {}),
             },
             message: JSON.parse(rawContent, BufferJSON.reviver) as proto.IMessage,
           };
