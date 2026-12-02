@@ -23,6 +23,7 @@ import type { Queue } from 'bullmq';
 import { Redis as IORedis } from 'ioredis';
 import type { Logger } from 'pino';
 import { config } from './config.js';
+import { shardOf } from './shard.js';
 import { usePrismaAuthState } from './auth-state.js';
 import { maybeReplyWithAi } from './ai-agent.js';
 import { maybeRunFlow } from './automation-engine.js';
@@ -50,6 +51,13 @@ const disconnectReasonName = (code?: number) => (code === undefined ? 'desconoci
 // connection can go weeks without reconnecting, so backfillAvatars (reconnect-only, gaps-only)
 // never revisits an avatar it already has — see refreshStaleAvatars below.
 const AVATAR_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
+// Las fotos de perfil casi nunca cambian. Las tandas (al reconectar y la revisión periódica) son
+// por EMPRESA, no por línea, y como mucho una cada 2 días: una empresa con 120 líneas pedía 200
+// fotos por cada reconexión de cada línea, y en una tormenta de reconexiones (2026-12-02) eso
+// eran decenas de miles de consultas a WhatsApp que saturaban el worker y tumbaban todas las líneas.
+const AVATAR_BATCH_COOLDOWN_S = 2 * 24 * 60 * 60;
+// Foto pedida al llegar un mensaje de un contacto sin foto: no se reintenta antes de esto.
+const AVATAR_CONTACT_COOLDOWN_MS = 2 * 24 * 60 * 60 * 1000;
 
 // Fallos de red pasajeros del servidor (DNS "ENOTFOUND a.whatsapp.net", cortes, timeouts):
 // antes la foto/audio recibido se perdía al primer intento. Se reintenta 2 veces (1s y 3s);
@@ -88,6 +96,10 @@ export class SessionManager {
   private readonly mediaRecoveryTimer: NodeJS.Timeout;
   private mediaRecoveryRunning = false;
   private readonly calls: CallHandler;
+  // Último intento de foto por contacto (refreshAvatar), para no pedirla en cada mensaje.
+  private readonly avatarTried = new Map<string, number>();
+  // Todas las consultas de fotos del worker pasan de a una por esta cola (ver refreshAvatarsFor).
+  private avatarChain: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly prisma: PrismaClient,
@@ -124,9 +136,14 @@ export class SessionManager {
       select: { id: true },
     });
 
-    for (const instance of instances) {
+    for (const instance of instances.filter((item) => this.isMine(item.id))) {
       void this.connect(instance.id).catch((error) => this.logger.error({ err: error, instanceId: instance.id }, 'bootstrap connect failed'));
     }
+  }
+
+  // Con varios workers, cada uno solo maneja las líneas que le tocan (ver shard.ts).
+  isMine(instanceId: string) {
+    return shardOf(instanceId, config.shards) === config.shard;
   }
 
   getSocket(instanceId: string) {
@@ -188,6 +205,10 @@ export class SessionManager {
 
     const instance = await this.prisma.whatsAppInstance.findUnique({ where: { id: instanceId } });
     if (!instance?.active || !instance.autoConnect || instance.provider !== 'BAILEYS') return;
+    if (!this.isMine(instanceId)) {
+      this.logger.warn({ instanceId, shard: config.shard, shards: config.shards }, 'instance belongs to another shard: not connecting here');
+      return;
+    }
 
     const hasLease = await this.ensureLease(instanceId);
     if (!hasLease) {
@@ -1353,13 +1374,33 @@ export class SessionManager {
   // tells us the photo actually changed.
   private refreshAvatar(companyId: string, socket: WASocket, contactId: string, waId: string, hasAvatar: string | null) {
     if (hasAvatar) return;
+    const now = Date.now();
+    if (now - (this.avatarTried.get(contactId) ?? 0) < AVATAR_CONTACT_COOLDOWN_MS) return;
+    if (this.avatarTried.size > 50_000) this.avatarTried.clear();
+    this.avatarTried.set(contactId, now);
     socket.profilePictureUrl(waId, 'image')
       .then((url) => { if (url) return this.setContactAvatar(companyId, contactId, url); })
       .catch(() => {});
   }
 
-  private async refreshAvatarsFor(companyId: string, socket: WASocket, contacts: { id: string; waId: string }[]) {
+  // Candado por empresa en Redis: la primera línea que lo toma hace la tanda; las demás líneas de
+  // la misma empresa (y las reconexiones siguientes) la saltan durante AVATAR_BATCH_COOLDOWN_S.
+  private async takeAvatarBatchSlot(kind: 'backfill' | 'refresh', companyId: string) {
+    const ok = await this.redis.set(`avatars:${kind}:${companyId}`, config.workerId, 'EX', AVATAR_BATCH_COOLDOWN_S, 'NX');
+    return ok === 'OK';
+  }
+
+  // Encola la tanda detrás de las demás: nunca hay dos tandas de fotos a la vez en el worker.
+  private refreshAvatarsFor(companyId: string, socket: WASocket, contacts: { id: string; waId: string }[]) {
+    const run = this.avatarChain.then(() => this.refreshAvatarsNow(companyId, socket, contacts));
+    this.avatarChain = run.catch(() => undefined);
+    return run;
+  }
+
+  private async refreshAvatarsNow(companyId: string, socket: WASocket, contacts: { id: string; waId: string }[]) {
     for (const contact of contacts) {
+      // La línea se desconectó mientras esperaba su turno: no tiene sentido seguir consultando.
+      if (![...this.sockets.values()].includes(socket)) return;
       try {
         const url = await socket.profilePictureUrl(contact.waId, 'image');
         if (url) await this.setContactAvatar(companyId, contact.id, url);
@@ -1375,6 +1416,7 @@ export class SessionManager {
   private async backfillAvatars(instanceId: string, socket: WASocket) {
     const instance = await this.prisma.whatsAppInstance.findUnique({ where: { id: instanceId }, select: { companyId: true } });
     if (!instance) return;
+    if (!(await this.takeAvatarBatchSlot('backfill', instance.companyId))) return;
     const contacts = await this.prisma.contact.findMany({
       where: { companyId: instance.companyId, avatarUrl: null },
       select: { id: true, waId: true },
@@ -1398,6 +1440,7 @@ export class SessionManager {
   private async refreshStaleAvatars(instanceId: string, socket: WASocket) {
     const instance = await this.prisma.whatsAppInstance.findUnique({ where: { id: instanceId }, select: { companyId: true } });
     if (!instance) return;
+    if (!(await this.takeAvatarBatchSlot('refresh', instance.companyId))) return;
     const contacts = await this.prisma.contact.findMany({
       where: { companyId: instance.companyId },
       select: { id: true, waId: true },
@@ -1467,7 +1510,10 @@ export class SessionManager {
   // Persists the new avatar and pushes it to every open conversation for that contact so the
   // inbox picture updates live, instead of only on the next full reload.
   private async setContactAvatar(companyId: string, contactId: string, avatarUrl: string | null) {
-    await this.prisma.contact.update({ where: { id: contactId }, data: { avatarUrl } });
+    // Si la foto no cambió no se escribe ni se avisa a los navegadores (antes, cada tanda
+    // republicaba cientos de conversaciones sin ningún cambio real).
+    const { count } = await this.prisma.contact.updateMany({ where: { id: contactId, OR: [{ avatarUrl: null }, { NOT: { avatarUrl } }] }, data: { avatarUrl } });
+    if (!count) return;
     const conversations = await this.prisma.conversation.findMany({
       where: { contactId },
       select: {

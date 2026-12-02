@@ -2,6 +2,7 @@ import { Worker, type Job } from 'bullmq';
 import { Redis as IORedis } from 'ioredis';
 import type { Logger } from 'pino';
 import { config } from './config.js';
+import { shardQueueName } from './shard.js';
 import type { SessionManager } from './session-manager.js';
 
 export class CommandWorker {
@@ -9,7 +10,7 @@ export class CommandWorker {
   private readonly worker: Worker;
 
   constructor(private readonly sessions: SessionManager, private readonly logger: Logger) {
-    this.worker = new Worker('whatsapp.commands', (job) => this.process(job), {
+    this.worker = new Worker(shardQueueName('whatsapp.commands', config.shard, config.shards), (job) => this.process(job), {
       connection: this.connection,
       concurrency: 10,
     });

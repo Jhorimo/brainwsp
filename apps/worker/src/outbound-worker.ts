@@ -5,6 +5,7 @@ import { Redis as IORedis } from 'ioredis';
 import type { Logger } from 'pino';
 import { resumeFlowDispatch, type FlowResumeJobData } from './automation-engine.js';
 import { config } from './config.js';
+import { shardQueueName } from './shard.js';
 import type { RealtimePublisher } from './realtime.js';
 import type { SessionManager } from './session-manager.js';
 import { downloadObjectBuffer, objectNameFromUrl } from './storage.js';
@@ -24,7 +25,7 @@ export class OutboundWorker {
     private readonly logger: Logger,
     private readonly outboundQueue: Queue,
   ) {
-    this.worker = new Worker('whatsapp.outbound', (job, token) => this.process(job, token), {
+    this.worker = new Worker(shardQueueName('whatsapp.outbound', config.shard, config.shards), (job, token) => this.process(job, token), {
       connection: this.connection,
       concurrency: config.concurrency,
     });

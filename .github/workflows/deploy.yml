@@ -116,7 +116,7 @@ jobs:
                       cd /root/mipse/brainwsp
                       COMPOSE="docker compose -f docker-compose.prod.yml"
                       WORKER_CHANGED="${{ needs.build.outputs.worker_changed }}"
-                      if [ "$WORKER_CHANGED" = "true" ]; then SERVICES="api web worker"; else SERVICES="api web"; fi
+                      if [ "$WORKER_CHANGED" = "true" ]; then SERVICES="api web $($COMPOSE config --services | grep -E '^worker[0-9]*$' | tr '\n' ' ')"; else SERVICES="api web"; fi
                       echo "Servicios a actualizar: $SERVICES"
 
 
@@ -170,10 +170,13 @@ jobs:
                       rolling api || { echo "Despliegue abortado: produccion sigue con la version anterior."; exit 1; }
                       rolling web || { echo "Despliegue abortado en web: api ya nueva, web sigue con la anterior."; exit 1; }
 
-                      # 4. El worker solo se reinicia si su codigo cambio (apagado ordenado,
-                      #    sin pedir QR). Un solo worker siempre: dos a la vez pelearian las sesiones.
+                      # 4. Los workers solo se reinician si su codigo cambio (apagado ordenado,
+                      #    sin pedir QR). Puede haber varios (worker, worker2, ...): cada uno maneja
+                      #    las lineas de su WORKER_SHARD (ver apps/worker/src/shard.ts), asi que no
+                      #    pelean sesiones. Se actualizan todos juntos para que usen el mismo reparto.
                       if [ "$WORKER_CHANGED" = "true" ]; then
-                          $COMPOSE up -d --no-deps worker
+                          WORKERS=$($COMPOSE config --services | grep -E '^worker[0-9]*$' | tr '\n' ' ')
+                          $COMPOSE up -d --no-deps $WORKERS
                       fi
 
                       echo "--- Despliegue correcto ---"

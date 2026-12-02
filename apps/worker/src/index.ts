@@ -9,6 +9,7 @@ import { OutboundWorker } from './outbound-worker.js';
 import { CommandWorker } from './command-worker.js';
 import { ensureBucket } from './storage.js';
 import { startWatchdog } from './watchdog.js';
+import { JobRouter } from './router.js';
 
 const realtime = new RealtimePublisher();
 const outboundQueueConnection = new IORedis(config.redisUrl, { maxRetriesPerRequest: null });
@@ -16,13 +17,14 @@ const outboundQueue = new Queue('whatsapp.outbound', { connection: outboundQueue
 const sessions = new SessionManager(prisma, realtime, logger, outboundQueue);
 const outbound = new OutboundWorker(prisma, sessions, realtime, logger, outboundQueue);
 const commands = new CommandWorker(sessions, logger);
+const router = config.shards > 1 ? new JobRouter(prisma, logger) : null;
 
 async function start() {
   await prisma.$connect();
   await ensureBucket();
   await sessions.bootstrap();
   startWatchdog(logger, (reason) => void shutdown(reason, 1));
-  logger.info('BrainWSP worker ready');
+  logger.info({ shard: config.shard, shards: config.shards }, 'BrainWSP worker ready');
 }
 
 // Docker espera stop_grace_period (60s en prod) antes de matar el proceso. Si algo del cierre se
@@ -38,7 +40,7 @@ async function shutdown(signal: string, exitCode = 0) {
     logger.error('shutdown took too long: forcing exit');
     process.exit(1);
   }, SHUTDOWN_DEADLINE_MS).unref();
-  await Promise.allSettled([commands.close(), outbound.close()]);
+  await Promise.allSettled([commands.close(), outbound.close(), router?.close()]);
   await sessions.close();
   await realtime.close();
   await Promise.allSettled([outboundQueue.close(), outboundQueueConnection.quit()]);
