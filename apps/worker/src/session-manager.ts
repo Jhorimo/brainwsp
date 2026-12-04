@@ -5,7 +5,9 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
+  getBinaryNodeChild,
   proto,
+  type BinaryNode,
   type WAMessage,
   type WASocket,
   isJidStatusBroadcast,
@@ -24,6 +26,7 @@ import { Redis as IORedis } from 'ioredis';
 import type { Logger } from 'pino';
 import { config } from './config.js';
 import { shardOf } from './shard.js';
+import { isLate, isPendingDelivery } from './pending-delivery.js';
 import { usePrismaAuthState } from './auth-state.js';
 import { maybeReplyWithAi } from './ai-agent.js';
 import { maybeRunFlow } from './automation-engine.js';
@@ -394,12 +397,44 @@ export class SessionManager {
     });
 
     socket.ev.on('messages.upsert', async ({ messages, type }) => {
-      if (type !== 'notify') return;
+      // `append` = pendientes que WhatsApp entrega al reconectar (ver pending-delivery.ts).
+      const pending = type !== 'notify';
+      let recovered = 0;
       for (const message of messages) {
-        await this.persistIncoming(instanceId, message, socket).catch((error) => {
+        if (pending && !isPendingDelivery(message)) continue;
+        const result = await this.persistIncoming(instanceId, message, socket, pending ? { pending: true } : undefined).catch((error) => {
           childLogger.error({ err: error, messageId: message.key.id }, 'failed to persist incoming message');
         });
+        if (pending && result === 'inserted') recovered += 1;
       }
+      if (recovered) childLogger.warn({ recovered }, 'pendientes: mensajes recuperados al reconectar');
+    });
+
+    // Diagnóstico de la cola de pendientes. Al conectar, WhatsApp avisa cuánto tiene guardado
+    // (offline_preview) y luego confirma que terminó de entregarlo (offline). Una línea que
+    // nunca recibe esa confirmación está "conectada" pero atascada: se deja constancia para
+    // poder verlo sin tener que deducirlo de que no llegan mensajes.
+    let pendingDone = false;
+    let pendingTimer: NodeJS.Timeout | undefined;
+    socket.ws.on('CB:ib,,offline_preview', (node: BinaryNode) => {
+      childLogger.info({ preview: getBinaryNodeChild(node, 'offline_preview')?.attrs }, 'pendientes: WhatsApp tiene mensajes guardados');
+    });
+    socket.ws.on('CB:ib,,offline', (node: BinaryNode) => {
+      pendingDone = true;
+      if (pendingTimer) clearTimeout(pendingTimer);
+      const count = Number(getBinaryNodeChild(node, 'offline')?.attrs.count || 0);
+      if (count) childLogger.info({ count }, 'pendientes: entrega terminada');
+    });
+    socket.ev.on('connection.update', (update) => {
+      if (update.connection === 'open' && !pendingDone) {
+        pendingTimer = setTimeout(() => {
+          if (!pendingDone && this.sockets.get(instanceId) === socket) {
+            childLogger.warn('pendientes: WhatsApp no terminó de entregar tras 2 min (línea posiblemente atascada)');
+          }
+        }, 120_000);
+        pendingTimer.unref();
+      }
+      if (update.connection === 'close' && pendingTimer) clearTimeout(pendingTimer);
     });
 
     // Recuperación puntual de un hueco (ver history-backfill.ts): al volver a vincular por QR,
@@ -597,7 +632,7 @@ export class SessionManager {
     instanceId: string,
     message: WAMessage,
     socket: WASocket,
-    opts?: { backfill?: boolean },
+    opts?: { backfill?: boolean; pending?: boolean },
   ): Promise<'inserted' | 'exists' | 'no-conversation' | undefined> {
     if (!message.key.remoteJid || !message.key.id || !message.message) return;
     // `fromMe` en un `notify` = lo escribió alguien desde el teléfono de la línea (u otro
@@ -842,6 +877,8 @@ export class SessionManager {
     }
 
     const backfillTs = new Date(sentAtMs);
+    // Pendiente que llega con retraso: hora real y sin respuestas automáticas.
+    const late = !!opts?.pending && isLate(sentAtMs, Date.now());
     if (opts?.backfill && !existingConversation) return 'no-conversation';
     const conversation = opts?.backfill && existingConversation
       ? // Mensaje viejo: lastMessageAt solo avanza si este es más reciente; no suma no leídos.
@@ -964,7 +1001,7 @@ export class SessionManager {
         direction: fromMe ? MessageDirection.OUTBOUND : MessageDirection.INBOUND,
         type: content.type,
         status: fromMe ? MessageStatus.SENT : MessageStatus.RECEIVED,
-        ...(opts?.backfill ? { sentAt: backfillTs, createdAt: backfillTs } : fromMe ? { sentAt: new Date() } : {}),
+        ...(opts?.backfill ? { sentAt: backfillTs, createdAt: backfillTs } : late ? { createdAt: backfillTs, ...(fromMe ? { sentAt: backfillTs } : {}) } : fromMe ? { sentAt: new Date() } : {}),
         body: content.body,
         caption: content.caption,
         fileName: content.fileName,
@@ -1015,7 +1052,7 @@ export class SessionManager {
     // Una automatización con keyword coincidente gana sobre la IA genérica — si disparó un
     // flujo, no tiene sentido además contestar con una respuesta libre de IA para el mismo
     // mensaje entrante.
-    if (!botDisabled && !fromMe) {
+    if (!botDisabled && !fromMe && !late) {
       maybeRunFlow(this.prisma, this.outboundQueue, this.realtime, this.logger, conversation.id)
         .then((triggered) => {
           if (!triggered) return maybeReplyWithAi(this.prisma, this.outboundQueue, this.realtime, this.logger, conversation.id);
@@ -1024,6 +1061,7 @@ export class SessionManager {
           this.logger.warn({ err: error, conversationId: conversation.id }, 'Automation/AI auto-reply failed');
         });
     }
+    return 'inserted';
   }
 
   // Descarga de un adjunto. Los canales (@newsletter) mandan la multimedia SIN cifrar y sin
