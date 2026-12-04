@@ -27,6 +27,7 @@ import type { Logger } from 'pino';
 import { config } from './config.js';
 import { shardOf } from './shard.js';
 import { isLate, isPendingDelivery } from './pending-delivery.js';
+import { buildStatusAck } from './status-ack.js';
 import { usePrismaAuthState } from './auth-state.js';
 import { maybeReplyWithAi } from './ai-agent.js';
 import { maybeRunFlow } from './automation-engine.js';
@@ -467,7 +468,17 @@ export class SessionManager {
       }
       armIdle();
     };
-    for (const tag of ['message', 'receipt', 'notification', 'call']) socket.ws.on(`CB:${tag}`, onPendingStanza);
+    for (const tag of ['message', 'receipt', 'notification', 'call', 'status']) socket.ws.on(`CB:${tag}`, onPendingStanza);
+    // Estados como `<status>`: Baileys no los confirma y WhatsApp corta la línea cada 50 minutos.
+    // Ver status-ack.ts.
+    let statusAcked = 0;
+    socket.ws.on('CB:status', (node: BinaryNode) => {
+      const ack = buildStatusAck(node);
+      if (!ack) return;
+      statusAcked += 1;
+      if (statusAcked === 1) childLogger.info({ type: node.attrs.type, offline: node.attrs.offline !== undefined }, 'estados: WhatsApp entrega estados como <status>, se confirman');
+      socket.sendNode(ack).catch((error) => childLogger.warn({ err: error, id: node.attrs.id }, 'estados: no se pudo confirmar un estado'));
+    });
     socket.ws.on('CB:ib,,offline_preview', (node: BinaryNode) => {
       childLogger.info({ preview: getBinaryNodeChild(node, 'offline_preview')?.attrs }, 'pendientes: WhatsApp tiene mensajes guardados');
       armIdle();

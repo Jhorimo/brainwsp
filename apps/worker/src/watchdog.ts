@@ -14,13 +14,20 @@ import type { Logger } from 'pino';
 //    Sano ronda 150-250 MB, así que 800 es crecimiento anormal, no carga normal.
 //  - Retraso: WATCHDOG_STRIKES (6) chequeos malos dentro de los últimos WATCHDOG_WINDOW (10),
 //    no necesariamente seguidos, para atrapar la saturación intermitente.
+//
+// 2026-12-04: tras un deploy, el worker 0 tuvo que bajar miles de mensajes pendientes de golpe,
+// pasó de 800 MB a los 6 min y el vigilante lo reinició tres veces seguidas: cada arranque
+// repetía la misma carga, así que reiniciar solo empeoraba (líneas reconectando en bucle).
+// Reiniciar arregla lo que se ACUMULA con las horas, no lo que aparece al arrancar. Por eso no
+// se reinicia antes de WATCHDOG_MIN_UPTIME_MIN (20) minutos de vida: en ese tramo solo avisa.
+// Si de verdad se desborda la memoria, el tope es el `mem_limit` del contenedor.
 
 const CHECK_MS = 30_000;
 // Tras arrancar, la reconexión de todas las líneas satura un rato a propósito: no se cuenta.
 const GRACE_MS = 5 * 60_000;
 const MEM_STRIKES = 3;
 
-export type WatchdogLimits = { lagMs: number; strikes: number; window: number; maxMemMb: number };
+export type WatchdogLimits = { lagMs: number; strikes: number; window: number; maxMemMb: number; minUptimeMs: number };
 
 export function watchdogLimits(env: Record<string, string | undefined>): WatchdogLimits {
   const num = (value: string | undefined, fallback: number) => {
@@ -33,6 +40,7 @@ export function watchdogLimits(env: Record<string, string | undefined>): Watchdo
     window,
     strikes: Math.min(window, Math.floor(num(env.WATCHDOG_STRIKES, 6))),
     maxMemMb: num(env.WATCHDOG_MAX_MEM_MB, 800),
+    minUptimeMs: num(env.WATCHDOG_MIN_UPTIME_MIN, 20) * 60_000,
   };
 }
 
@@ -43,13 +51,15 @@ export class WatchdogState {
 
   constructor(private readonly limits: WatchdogLimits) {}
 
-  check(p99LagMs: number, memMb: number): { restart: 'lag' | 'memory' | null; lagBad: number; memBad: number } {
+  /** `held`: había motivo para reiniciar pero el worker acaba de arrancar, así que solo se avisa. */
+  check(p99LagMs: number, memMb: number, uptimeMs = Infinity): { restart: 'lag' | 'memory' | null; held: 'lag' | 'memory' | null; lagBad: number; memBad: number } {
     this.recent.push(p99LagMs > this.limits.lagMs);
     if (this.recent.length > this.limits.window) this.recent.shift();
     const lagBad = this.recent.filter(Boolean).length;
     this.memStrikes = memMb > this.limits.maxMemMb ? this.memStrikes + 1 : 0;
-    const restart = this.memStrikes >= MEM_STRIKES ? 'memory' : lagBad >= this.limits.strikes ? 'lag' : null;
-    return { restart, lagBad, memBad: this.memStrikes };
+    const reason = this.memStrikes >= MEM_STRIKES ? 'memory' : lagBad >= this.limits.strikes ? 'lag' : null;
+    const young = uptimeMs < this.limits.minUptimeMs;
+    return { restart: young ? null : reason, held: young ? reason : null, lagBad, memBad: this.memStrikes };
   }
 }
 
@@ -71,8 +81,10 @@ export function startWatchdog(logger: Logger, restart: (reason: string) => void)
     checks += 1;
     if (Date.now() - startedAt < GRACE_MS) return;
 
-    const { restart: reason, lagBad, memBad } = state.check(p99, memMb);
-    if (reason) {
+    const { restart: reason, held, lagBad, memBad } = state.check(p99, memMb, Date.now() - startedAt);
+    if (held) {
+      logger.warn({ reason: held, p99LagMs: p99, memMb, lagBad, memBad, limits }, 'watchdog: saturado recién arrancado, no se reinicia (reiniciar repetiría la misma carga)');
+    } else if (reason) {
       logger.error({ reason, p99LagMs: p99, memMb, lagBad, memBad, limits }, 'watchdog: worker saturado, reinicio ordenado');
       clearInterval(timer);
       restart(`watchdog-${reason}`);

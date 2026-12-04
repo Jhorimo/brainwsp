@@ -2,8 +2,8 @@
 // Desde la 7.0.0-rc, Baileys responde a cada mensaje ignorado con un RECHAZO (ack con error 500)
 // en vez del acuse normal de siempre. WhatsApp no da por entregado un mensaje rechazado: se
 // queda en la cola de pendientes de la línea, la cola deja de avanzar y la línea queda
-// "conectada" sin recibir nada (43 líneas el 2026-12-04), además de un corte de conexión cada
-// 50 min ("Stream Errored (ack)" con class=status). Aquí se vuelve al acuse normal.
+// "conectada" sin recibir nada (43 líneas el 2026-12-04). Aquí se vuelve al acuse normal.
+// (El corte cada 50 min con class=status NO venía de aquí: ver apps/worker/src/status-ack.ts.)
 //
 // Se ejecuta al construir la imagen del worker y al arrancar en local. Es idempotente, y falla a
 // propósito si el código de Baileys cambió y ya no encuentra la línea: mejor una construcción
