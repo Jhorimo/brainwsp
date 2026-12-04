@@ -242,7 +242,10 @@ export class SessionManager {
     }
     // Baileys registra en "info" cada notificación de historial con el payload completo (cientos de
     // KB por línea) y cada reintento de QR: llenaba el disco. Para Baileys solo se guarda warn+.
-    const baileysLogger = this.logger.child({ instanceId }, { level: 'warn' });
+    // BAILEYS_TRACE_INSTANCES=<id>,<id>: registro completo (cada trama que entra y sale) solo para
+    // esas líneas, para diagnosticar una línea atascada. Temporal: genera mucho registro.
+    const traced = (process.env.BAILEYS_TRACE_INSTANCES || '').split(',').map((id) => id.trim()).includes(instanceId);
+    const baileysLogger = this.logger.child({ instanceId }, { level: traced ? 'trace' : 'warn' });
 
     // An outdated WA Web protocol version is the classic cause of messages
     // arriving on the recipient's device stuck on "Esperando este mensaje":
@@ -264,6 +267,8 @@ export class SessionManager {
       generateHighQualityLinkPreview: false,
       // Los estados (historias de 24 h) no se usan en el panel y ya se descartaban al guardar;
       // ignorarlos aquí evita que Baileys los descifre y llene el log de "transaction failed".
+      // OJO: Baileys rechaza (ack con error) lo que ignora y eso atasca la línea; por eso la
+      // imagen se construye con scripts/patch-baileys.mjs, que lo cambia por el acuse normal.
       shouldIgnoreJid: (jid) => isJidStatusBroadcast(jid),
       getMessage: async (key) => {
         if (!key.id) return undefined;

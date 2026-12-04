@@ -8,6 +8,8 @@ COPY packages/database/package.json packages/database/package.json
 RUN apk add --no-cache git
 RUN npm install
 COPY . .
+# Ver scripts/patch-baileys.mjs: sin esto las líneas dejan de recibir mensajes.
+RUN node scripts/patch-baileys.mjs
 RUN npm run db:generate && npm run build -w @brainwsp/worker
 
 FROM node:22-alpine AS runtime
