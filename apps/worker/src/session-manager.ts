@@ -415,31 +415,79 @@ export class SessionManager {
       if (recovered) childLogger.warn({ recovered }, 'pendientes: mensajes recuperados al reconectar');
     });
 
-    // Diagnóstico de la cola de pendientes. Al conectar, WhatsApp avisa cuánto tiene guardado
-    // (offline_preview) y luego confirma que terminó de entregarlo (offline). Una línea que
-    // nunca recibe esa confirmación está "conectada" pero atascada: se deja constancia para
-    // poder verlo sin tener que deducirlo de que no llegan mensajes.
+    // Cola de pendientes. Al conectar, WhatsApp avisa cuánto tiene guardado para la línea
+    // (offline_preview) y lo entrega POR TANDAS: manda una tanda solo cuando el cliente la pide, y
+    // al final confirma con `offline`. Baileys pide una única tanda de 100 y nunca más, así que una
+    // línea con más de 100 cosas guardadas (la de "Wendy" tenía 7.629 el 2026-12-04) recibía 100
+    // por conexión y se quedaba ahí para siempre: "conectada" pero sin recibir un solo mensaje
+    // nuevo, porque los nuevos van al final de esa misma cola. Aquí se piden las tandas siguientes
+    // hasta que WhatsApp confirma que terminó.
+    const BATCH = 100;
     let pendingDone = false;
-    let pendingTimer: NodeJS.Timeout | undefined;
+    let inBatch = 0;
+    let drained = 0;
+    let idleRequests = 0;
+    let idleTimer: NodeJS.Timeout | undefined;
+    let stuckTimer: NodeJS.Timeout | undefined;
+    const stopPending = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (stuckTimer) clearTimeout(stuckTimer);
+    };
+    const requestBatch = () => {
+      if (pendingDone || this.sockets.get(instanceId) !== socket) return;
+      socket
+        .sendNode({ tag: 'ib', attrs: {}, content: [{ tag: 'offline_batch', attrs: { count: String(BATCH) } }] })
+        .catch((error) => childLogger.warn({ err: error }, 'pendientes: no se pudo pedir la siguiente tanda'));
+    };
+    // Red de seguridad por si la cuenta de la tanda no cuadra con lo que manda WhatsApp: si la
+    // entrega se queda quieta sin haber terminado, se pide otra tanda. Con tope, para no insistir
+    // sin fin si WhatsApp no responde.
+    const armIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (pendingDone) return;
+      idleTimer = setTimeout(() => {
+        if (pendingDone || idleRequests >= 20) return;
+        idleRequests += 1;
+        inBatch = 0;
+        requestBatch();
+        armIdle();
+      }, 4_000);
+      idleTimer.unref();
+    };
+    const onPendingStanza = (node: BinaryNode) => {
+      if (pendingDone || node.attrs.offline === undefined) return;
+      drained += 1;
+      inBatch += 1;
+      idleRequests = 0;
+      if (inBatch >= BATCH) {
+        inBatch = 0;
+        // Un respiro entre tandas: varias líneas vaciando miles de pendientes a la vez no deben
+        // acaparar el hilo del worker.
+        setTimeout(requestBatch, 300).unref();
+      }
+      armIdle();
+    };
+    for (const tag of ['message', 'receipt', 'notification', 'call']) socket.ws.on(`CB:${tag}`, onPendingStanza);
     socket.ws.on('CB:ib,,offline_preview', (node: BinaryNode) => {
       childLogger.info({ preview: getBinaryNodeChild(node, 'offline_preview')?.attrs }, 'pendientes: WhatsApp tiene mensajes guardados');
+      armIdle();
+      if (!stuckTimer) {
+        stuckTimer = setTimeout(() => {
+          if (!pendingDone && this.sockets.get(instanceId) === socket) {
+            childLogger.warn({ drained }, 'pendientes: WhatsApp no terminó de entregar tras 10 min (línea posiblemente atascada)');
+          }
+        }, 10 * 60_000);
+        stuckTimer.unref();
+      }
     });
     socket.ws.on('CB:ib,,offline', (node: BinaryNode) => {
       pendingDone = true;
-      if (pendingTimer) clearTimeout(pendingTimer);
+      stopPending();
       const count = Number(getBinaryNodeChild(node, 'offline')?.attrs.count || 0);
-      if (count) childLogger.info({ count }, 'pendientes: entrega terminada');
+      if (count || drained) childLogger.info({ count, drained }, 'pendientes: entrega terminada');
     });
     socket.ev.on('connection.update', (update) => {
-      if (update.connection === 'open' && !pendingDone) {
-        pendingTimer = setTimeout(() => {
-          if (!pendingDone && this.sockets.get(instanceId) === socket) {
-            childLogger.warn('pendientes: WhatsApp no terminó de entregar tras 2 min (línea posiblemente atascada)');
-          }
-        }, 120_000);
-        pendingTimer.unref();
-      }
-      if (update.connection === 'close' && pendingTimer) clearTimeout(pendingTimer);
+      if (update.connection === 'close') stopPending();
     });
 
     // Recuperación puntual de un hueco (ver history-backfill.ts): al volver a vincular por QR,
