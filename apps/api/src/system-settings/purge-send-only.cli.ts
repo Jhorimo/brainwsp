@@ -31,7 +31,12 @@ async function main() {
     }
     const storage = new StorageService();
     const service = new SystemSettingsService(prisma, storage, new MediaDedupService(prisma, storage));
-    await service.purgeSendOnly();
+    const failed = await service.purgeSendOnly();
+    if (failed.length) {
+      console.log(`\nBORRADO INCOMPLETO: falló en ${failed.join(', ')} (ver el error arriba). Se puede volver a lanzar: retoma donde quedó.`);
+      process.exitCode = 1;
+      return;
+    }
     console.log('\nBORRADO TERMINADO');
   } finally {
     await prisma.$disconnect();

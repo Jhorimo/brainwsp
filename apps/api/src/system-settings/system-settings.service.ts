@@ -8,6 +8,7 @@ import { MediaDedupService, objectNameFromUrl } from './media-dedup.service';
 const SETTINGS_ROW_ID = 1;
 const SEND_ONLY_KEEP_DAYS = 7;
 const SEND_ONLY_BATCH = 2000;
+const SEND_ONLY_CHAT_BATCH = 500;
 
 @Injectable()
 export class SystemSettingsService {
@@ -105,16 +106,21 @@ export class SystemSettingsService {
   // mira nadie. Se borra TODO lo recibido y lo enviado con más de SEND_ONLY_KEEP_DAYS (el
   // envío reciente se conserva: el worker lo necesita para reintentos y la API para informar
   // el estado). Por tandas, y el archivo solo se borra de MinIO si ya no lo usa nadie más.
-  async purgeSendOnly() {
+  // Devuelve las empresas cuya limpieza falló (vacío = todo bien), para que quien la lanza
+  // a mano no dé por terminado un borrado que se cortó a medias.
+  async purgeSendOnly(): Promise<string[]> {
     return this.dedup.exclusive(async () => {
+      const failed: string[] = [];
       const companies = await this.prisma.company.findMany({ where: { sendOnly: true }, select: { id: true, name: true } });
       for (const company of companies) {
         try {
           await this.purgeSendOnlyCompany(company);
         } catch (error) {
+          failed.push(company.name);
           this.logger.error(`solo envío: falló la limpieza de ${company.name} — ${error instanceof Error ? error.message : error}`);
         }
       }
+      return failed;
     });
   }
 
@@ -142,10 +148,23 @@ export class SystemSettingsService {
       if (count === 0) break;
     }
     // Chats que quedaron vacíos (con una hora de margen: un envío nuevo crea el chat antes
-    // que su mensaje).
-    const { count: conversations } = await this.prisma.conversation.deleteMany({
-      where: { companyId: company.id, messages: { none: {} }, updatedAt: { lt: new Date(Date.now() - 60 * 60 * 1000) } },
-    });
+    // que su mensaje). Por tandas: borrar decenas de miles de chats en una sola sentencia
+    // superaba el tiempo máximo de la base (2026-12-07) y no se borraba ninguno.
+    const emptyBefore = new Date(Date.now() - 60 * 60 * 1000);
+    let conversations = 0;
+    for (;;) {
+      const empty = await this.prisma.conversation.findMany({
+        where: { companyId: company.id, messages: { none: {} }, updatedAt: { lt: emptyBefore } },
+        select: { id: true },
+        take: SEND_ONLY_CHAT_BATCH,
+      });
+      if (empty.length === 0) break;
+      const { count } = await this.prisma.conversation.deleteMany({
+        where: { id: { in: empty.map((c) => c.id) }, messages: { none: {} } },
+      });
+      conversations += count;
+      if (count === 0) break;
+    }
     this.logger.log(`solo envío: ${company.name} — ${messages} mensajes, ${files} archivos y ${conversations} chats vacíos borrados`);
   }
 
