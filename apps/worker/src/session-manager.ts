@@ -692,6 +692,17 @@ export class SessionManager {
   // `backfill`: recuperación de historial (ver history-backfill.ts). Guarda el mensaje con su
   // hora real y nada más: sin no leídos, prospecto, bot, anuncio ni aviso en tiempo real, y
   // solo en conversaciones que ya existen (no crea chats ni contactos nuevos).
+  // Con caché de 5 min: se consulta por cada mensaje entrante.
+  private readonly sendOnlyCache = new Map<string, { value: boolean; at: number }>();
+  private async isSendOnly(instanceId: string) {
+    const cached = this.sendOnlyCache.get(instanceId);
+    if (cached && Date.now() - cached.at < 5 * 60_000) return cached.value;
+    const row = await this.prisma.whatsAppInstance.findUnique({ where: { id: instanceId }, select: { company: { select: { sendOnly: true } } } });
+    const value = row?.company.sendOnly ?? false;
+    this.sendOnlyCache.set(instanceId, { value, at: Date.now() });
+    return value;
+  }
+
   private async persistIncoming(
     instanceId: string,
     message: WAMessage,
@@ -763,6 +774,9 @@ export class SessionManager {
     }
     const remoteJid = message.key.remoteJid;
     if (remoteJid === 'status@broadcast') return;
+    // Empresa "solo envío" (Company.sendOnly): sus líneas solo mandan por API, así que no se
+    // guarda nada de lo que llega (ni contacto, ni chat, ni se descarga el archivo).
+    if (await this.isSendOnly(instanceId)) return;
 
     // Baileys can re-emit the same message after a reconnect/history sync.
     // Check idempotency before incrementing unread counters or publishing realtime events.

@@ -23,6 +23,11 @@ export class UpdateCompanyAdminDto {
   @IsArray()
   @IsIn(MODULE_KEYS, { each: true })
   moduleOverrides?: string[];
+
+  @ApiPropertyOptional({ description: 'Solo envío: no se guarda lo que reciben sus líneas y su historial se borra cada noche.' })
+  @IsOptional()
+  @IsBoolean()
+  sendOnly?: boolean;
 }
 
 export class CreatePlanDto {

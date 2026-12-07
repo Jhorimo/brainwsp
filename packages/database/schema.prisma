@@ -142,6 +142,11 @@ model Company {
   // "Firmar mensajes con el nombre del agente": lo que envía una persona desde el panel sale
   // como "*Nombre:*\n<mensaje>" (ver ConversationsService.signWithAgentName).
   signAgentName  Boolean            @default(false)
+  // "Solo envío": las líneas de esta empresa solo se usan para mandar mensajes por API (nadie
+  // mira sus chats). El worker no guarda nada de lo que reciben (ni mensajes ni archivos) y
+  // cada noche se borra su historial: ver SystemSettingsService.purgeSendOnly. Se activa
+  // desde /admin/clients. 2026-12-07: una sola empresa así ocupaba la mitad del disco.
+  sendOnly       Boolean            @default(false)
   createdAt      DateTime           @default(now())
   updatedAt      DateTime           @updatedAt
   plan           Plan?              @relation(fields: [planId], references: [id], onDelete: SetNull)

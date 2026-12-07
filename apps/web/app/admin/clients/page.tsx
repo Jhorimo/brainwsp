@@ -14,6 +14,7 @@ type Company = {
   id: string; name: string; active: boolean; phone?: string | null;
   planId?: string | null; plan?: Plan | null; planStartedAt?: string | null; licenseRenewsAt?: string | null; createdAt: string;
   moduleOverrides: string[];
+  sendOnly?: boolean;
   users: Owner[];
   _count: { instances: number; conversations: number; users: number };
 };
@@ -67,6 +68,20 @@ export default function AdminClientsPage() {
     } catch (err) {
       setCompanies((current) => current.map((item) => item.id === company.id ? { ...item, active: !active } : item));
       setError(err instanceof Error ? err.message : 'No se pudo actualizar el estado');
+    }
+  };
+
+  // "Solo envío": líneas usadas únicamente para mandar por API. Activarlo BORRA cada noche el
+  // historial de la empresa, así que se pide confirmación explícita.
+  const toggleSendOnly = async (company: Company) => {
+    const sendOnly = !company.sendOnly;
+    if (sendOnly && !window.confirm(`¿Poner "${company.name}" en modo solo envío?\n\nDeja de guardarse todo lo que reciben sus líneas y esta noche se borran sus chats recibidos y los archivos. Lo enviado se conserva 7 días. No se puede deshacer.`)) return;
+    setCompanies((current) => current.map((item) => item.id === company.id ? { ...item, sendOnly } : item));
+    try {
+      await apiFetch(`/admin/companies/${company.id}`, { method: 'PATCH', body: JSON.stringify({ sendOnly }) });
+    } catch (err) {
+      setCompanies((current) => current.map((item) => item.id === company.id ? { ...item, sendOnly: !sendOnly } : item));
+      setError(err instanceof Error ? err.message : 'No se pudo actualizar el modo solo envío');
     }
   };
 
@@ -219,6 +234,7 @@ export default function AdminClientsPage() {
                   <td>{new Date(company.createdAt).toLocaleDateString('es-PE')}</td>
                   <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
                     <button className="button small" onClick={() => openModules(company)}><LayoutGrid size={13} />Módulos{company.moduleOverrides.length > 0 && <Sparkles size={11} color="var(--text-warning-5)" style={{ marginLeft: 4 }} />}</button>{' '}
+                    <button className={`button small ${company.sendOnly ? 'primary' : ''}`} title="Líneas solo para enviar por API: no se guarda lo recibido y el historial se borra cada noche" onClick={() => void toggleSendOnly(company)}>{company.sendOnly ? 'Solo envío: sí' : 'Solo envío'}</button>{' '}
                     <button className="button small info" disabled={busyId === company.id} onClick={() => void viewPanel(company)}>{busyId === company.id ? '...' : 'Ver panel'}</button>{' '}
                     <button className={`button small ${company.active ? 'danger' : 'primary'}`} onClick={() => void toggleActive(company)}>{company.active ? 'Suspender' : 'Activar'}</button>{' '}
                     <button className="button small danger" disabled={busyId === company.id} onClick={() => void deleteCompany(company)}>Eliminar</button>

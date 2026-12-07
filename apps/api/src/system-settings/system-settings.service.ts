@@ -1,10 +1,13 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
+import { MessageDirection, MessageStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { StorageService } from '../storage/storage.service';
 import { MediaDedupService, objectNameFromUrl } from './media-dedup.service';
 
 const SETTINGS_ROW_ID = 1;
+const SEND_ONLY_KEEP_DAYS = 7;
+const SEND_ONLY_BATCH = 2000;
 
 @Injectable()
 export class SystemSettingsService {
@@ -94,7 +97,56 @@ export class SystemSettingsService {
   // los borra a mano desde el panel si hace falta espacio.
   @Cron('30 4 * * *')
   async purgeOldMedia() {
-    return this.dedup.exclusive(() => this.purgeOldMediaUnlocked());
+    await this.dedup.exclusive(() => this.purgeOldMediaUnlocked());
+    await this.purgeSendOnly();
+  }
+
+  // Empresas "solo envío" (Company.sendOnly): líneas que solo mandan por API y cuyos chats no
+  // mira nadie. Se borra TODO lo recibido y lo enviado con más de SEND_ONLY_KEEP_DAYS (el
+  // envío reciente se conserva: el worker lo necesita para reintentos y la API para informar
+  // el estado). Por tandas, y el archivo solo se borra de MinIO si ya no lo usa nadie más.
+  async purgeSendOnly() {
+    return this.dedup.exclusive(async () => {
+      const companies = await this.prisma.company.findMany({ where: { sendOnly: true }, select: { id: true, name: true } });
+      for (const company of companies) {
+        try {
+          await this.purgeSendOnlyCompany(company);
+        } catch (error) {
+          this.logger.error(`solo envío: falló la limpieza de ${company.name} — ${error instanceof Error ? error.message : error}`);
+        }
+      }
+    });
+  }
+
+  private async purgeSendOnlyCompany(company: { id: string; name: string }) {
+    const cutoff = new Date(Date.now() - SEND_ONLY_KEEP_DAYS * 24 * 60 * 60 * 1000);
+    const where = {
+      companyId: company.id,
+      OR: [{ direction: MessageDirection.INBOUND }, { createdAt: { lt: cutoff } }],
+      status: { notIn: [MessageStatus.QUEUED, MessageStatus.PROCESSING] },
+    };
+    let messages = 0;
+    let files = 0;
+    for (;;) {
+      const batch = await this.prisma.message.findMany({ where, select: { id: true, mediaUrl: true }, take: SEND_ONLY_BATCH });
+      if (batch.length === 0) break;
+      const ids = batch.map((m) => m.id);
+      const objectNames = batch.filter((m) => m.mediaUrl).map((m) => objectNameFromUrl(m.mediaUrl as string));
+      if (objectNames.length) {
+        const unused = await this.dedup.unreferencedObjects(objectNames, ids);
+        await this.storage.removeObjects(unused);
+        files += unused.length;
+      }
+      const { count } = await this.prisma.message.deleteMany({ where: { id: { in: ids } } });
+      messages += count;
+      if (count === 0) break;
+    }
+    // Chats que quedaron vacíos (con una hora de margen: un envío nuevo crea el chat antes
+    // que su mensaje).
+    const { count: conversations } = await this.prisma.conversation.deleteMany({
+      where: { companyId: company.id, messages: { none: {} }, updatedAt: { lt: new Date(Date.now() - 60 * 60 * 1000) } },
+    });
+    this.logger.log(`solo envío: ${company.name} — ${messages} mensajes, ${files} archivos y ${conversations} chats vacíos borrados`);
   }
 
   private async purgeOldMediaUnlocked() {
