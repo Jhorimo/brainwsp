@@ -25,6 +25,8 @@ export interface TrackedCall {
   callId: string;
   instanceId: string;
   companyId: string;
+  // Empresa en modo "solo envío": la llamada no se guarda en el historial del chat.
+  sendOnly?: boolean;
   lineName: string;
   from: string;
   isVideo: boolean;
@@ -108,7 +110,7 @@ export class CallHandler {
   }
 
   private async start(instanceId: string, event: WACallEvent, simulated: boolean) {
-    const instance = await this.prisma.whatsAppInstance.findUnique({ where: { id: instanceId }, select: { companyId: true, name: true } });
+    const instance = await this.prisma.whatsAppInstance.findUnique({ where: { id: instanceId }, select: { companyId: true, name: true, company: { select: { sendOnly: true } } } });
     if (!instance) return;
 
     const strip = (jid: string) => {
@@ -135,6 +137,7 @@ export class CallHandler {
       callId: event.id,
       instanceId,
       companyId: instance.companyId,
+      sendOnly: instance.company.sendOnly,
       lineName: instance.name,
       from: event.from,
       isVideo: !!event.isVideo,
@@ -203,6 +206,7 @@ export class CallHandler {
 
   private async persistHistory(call: TrackedCall, reason: CallEndReason) {
     if (!call.conversationId || !call.contactId) return; // contacto sin chat en esta línea: solo aviso
+    if (call.sendOnly) return; // solo envío: no se guarda nada de lo recibido
     const durationSeconds = reason === 'answered' && call.acceptedAt ? Math.max(0, Math.round((Date.now() - call.acceptedAt) / 1000)) : undefined;
     const message = await this.prisma.message.create({
       data: {

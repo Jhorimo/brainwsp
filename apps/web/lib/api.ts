@@ -127,6 +127,9 @@ export async function fetchAsFile(url: string, fileName: string, mimeType: strin
 // devuelve una página HTML (502/503/504) y response.json() mostraba "Unexpected token '<'".
 const SERVER_UNAVAILABLE_MESSAGE = 'El sistema se está actualizando o no está disponible en este momento. Intenta de nuevo en unos segundos.';
 
+const CONNECTION_LOST_MESSAGE = 'No se pudo conectar con el servidor. Revisa tu conexión a internet e intenta de nuevo.';
+const CONNECTION_LOST_UPLOAD_MESSAGE = 'La subida se cortó antes de terminar. Revisa tu conexión a internet e intenta de nuevo; si el archivo es muy pesado, prueba con uno más liviano.';
+
 // Lee la respuesta como JSON sin romperse si llega HTML u otra cosa.
 export async function readJsonResponse<T = any>(response: Response): Promise<T> {
   try {
@@ -139,14 +142,22 @@ export async function readJsonResponse<T = any>(response: Response): Promise<T> 
 export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
   const token = getToken();
   const isFormData = typeof FormData !== 'undefined' && init.body instanceof FormData;
-  const response = await fetch(`${API_URL}${path}`, {
-    ...init,
-    headers: {
-      ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init.headers || {}),
-    },
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_URL}${path}`, {
+      ...init,
+      headers: {
+        ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(init.headers || {}),
+      },
+    });
+  } catch (error) {
+    // El navegador no pudo completar la petición (se cortó la conexión, o no pudo leer el
+    // archivo): su mensaje es "Failed to fetch", que a quien atiende no le dice nada.
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
+    throw new Error(isFormData ? CONNECTION_LOST_UPLOAD_MESSAGE : CONNECTION_LOST_MESSAGE);
+  }
 
   if (response.status === 401 && typeof window !== 'undefined') {
     clearAuthSession();

@@ -537,6 +537,9 @@ export class ConversationsService {
         fileName: file.originalname,
         mimeType: uploadMimeType,
         mediaUrl: internalUrl,
+        // Sin esto lo enviado desde el panel quedaba sin peso: no entraba en las estadísticas
+        // de espacio ni se podía saber cuánto pesaba un envío rechazado por WhatsApp.
+        fileSize: uploadBuffer.length,
         sentByUserId,
         quotedMessageId: await this.resolveQuote(companyId, conversationId, quotedMessageId),
         ...(type === MessageType.AUDIO && ptt ? { metadata: { ptt: true } } : {}),

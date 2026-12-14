@@ -10,6 +10,7 @@ import type { RealtimePublisher } from './realtime.js';
 import type { SessionManager } from './session-manager.js';
 import { downloadObjectBuffer, objectNameFromUrl } from './storage.js';
 import { transcodeToOggOpus } from './audio-transcode.js';
+import { compressVideo, videoCompressThresholdBytes } from './video-transcode.js';
 import { classifySendError, ORDER_RETRY_DELAY_MS, ORDER_WAIT_MAX_MS, RECONNECT_RETRY_DELAY_MS, SEND_ERROR_TEXT, shouldKeepWaiting } from './outbound-policy.js';
 
 type OutboundJobData = { messageId: string } | { instanceId: string; targetMessageId: string; emoji: string } | { instanceId: string; targetMessageId: string } | FlowResumeJobData;
@@ -197,10 +198,27 @@ export class OutboundWorker {
         }, options);
       } else if (message.type === MessageType.VIDEO) {
         if (!message.mediaUrl) throw new Error('El video no tiene URL');
-        const buffer = await downloadObjectBuffer(objectNameFromUrl(message.mediaUrl));
+        const original = await downloadObjectBuffer(objectNameFromUrl(message.mediaUrl));
+        // Videos pesados: se comprimen antes de mandarlos (ver video-transcode.ts). Si la
+        // compresión falla o no achica, sale el original, como siempre.
+        let buffer = original;
+        let mimetype = message.mimeType || 'video/mp4';
+        if (original.length > videoCompressThresholdBytes()) {
+          const startedAt = Date.now();
+          try {
+            const compressed = await compressVideo(original);
+            if (compressed.length < original.length) {
+              buffer = compressed;
+              mimetype = 'video/mp4';
+            }
+            this.logger.info({ messageId: message.id, originalMb: Math.round(original.length / 1048576), finalMb: Math.round(buffer.length / 1048576), seconds: Math.round((Date.now() - startedAt) / 1000) }, 'video pesado: comprimido antes de enviar');
+          } catch (error) {
+            this.logger.warn({ err: error, messageId: message.id, originalMb: Math.round(original.length / 1048576) }, 'video pesado: no se pudo comprimir, se envía el original');
+          }
+        }
         response = await socket.sendMessage(message.contact.waId, {
           video: buffer,
-          mimetype: message.mimeType || 'video/mp4',
+          mimetype,
           caption: message.caption || undefined,
         }, options);
       } else if (message.type === MessageType.AUDIO) {
