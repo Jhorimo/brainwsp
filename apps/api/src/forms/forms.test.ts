@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { crmBaseUrl } from './crm-connection.cli';
+import { decryptApiSecret } from '../common/utils/secret';
+import { add, serverUrl } from './crm-connection.cli';
 import { signCrmRequest, verifyCrmRequest } from './crm-signature';
+import { escapeLike } from './forms.service';
 import { mapFields, mapForm, mapResponse } from './forms.mapper';
 
 const FIELDS = mapFields([
@@ -58,8 +63,54 @@ test('la firma del CRM vale 5 minutos y solo con su secreto', () => {
 });
 
 test('la dirección del CRM exige https', () => {
-  assert.equal(crmBaseUrl('https://crm.ejemplo.pe/'), 'https://crm.ejemplo.pe');
-  assert.equal(crmBaseUrl('http://127.0.0.1:8001'), 'http://127.0.0.1:8001');
-  assert.throws(() => crmBaseUrl('http://crm.ejemplo.pe'));
-  assert.throws(() => crmBaseUrl('https://a:b@crm.ejemplo.pe'));
+  assert.equal(serverUrl('https://crm.ejemplo.pe/'), 'https://crm.ejemplo.pe');
+  assert.equal(serverUrl('http://127.0.0.1:8001'), 'http://127.0.0.1:8001');
+  assert.throws(() => serverUrl('http://crm.ejemplo.pe'));
+  assert.throws(() => serverUrl('https://a:b@crm.ejemplo.pe'));
+});
+
+test('la firma cubre el cuerpo tal como llegó', () => {
+  const now = 1_800_000_000_000;
+  const at = String(now / 1000);
+  const body = Buffer.from('{"correo":"ana@ejemplo.pe"}');
+  const signature = signCrmRequest('s', at, body.toString());
+  assert.equal(verifyCrmRequest('s', at, signature, body, now), true);
+  assert.equal(verifyCrmRequest('s', at, signature, Buffer.from('{"correo":"eva@ejemplo.pe"}'), now), false);
+  assert.equal(verifyCrmRequest('s', at, signature, undefined, now), false);
+});
+
+test('un correo con «_» no hace de comodín', () => {
+  assert.equal(escapeLike('ana_paz%\\@ejemplo.pe'), 'ana\\_paz\\%\\\\@ejemplo.pe');
+});
+
+test('conectar escribe las claves en un archivo 600, sin pisar otro ni dejarlo si falla la base', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'crm-'));
+  const file = join(dir, 'crm.env');
+  type Data = { tokenEncrypted: string; secretEncrypted: string; baseUrl: string };
+  let saved: Data | undefined;
+  let fail = false;
+  const prisma = { crmConnection: {
+    findUnique: async () => null,
+    upsert: async ({ create }: { create: Data }) => { if (fail) throw new Error('base'); saved = create; },
+  } } as never;
+  const before = process.env.CREDENTIAL_ENCRYPTION_KEY;
+  try {
+    delete process.env.CREDENTIAL_ENCRYPTION_KEY;
+    await assert.rejects(add(prisma, 'Braintech', 'https://crm.ejemplo.pe', 'https://api.ejemplo.pe', file), /CREDENTIAL_ENCRYPTION_KEY/);
+    assert.equal(existsSync(file), false);
+
+    process.env.CREDENTIAL_ENCRYPTION_KEY = 'prueba';
+    const id = await add(prisma, 'Braintech', 'https://crm.ejemplo.pe/', 'https://api.ejemplo.pe/api', file);
+    assert.equal(statSync(file).mode & 0o777, 0o600);
+    const env = Object.fromEntries(readFileSync(file, 'utf8').trim().split('\n').map((line) => line.split('=')));
+    assert.deepEqual([env.BRAINWSP_CRM_URL, env.BRAINWSP_CRM_CONEXION_ID, env.BRAINWSP_CRM_SECRETO], ['https://api.ejemplo.pe', id, decryptApiSecret(saved!.secretEncrypted)]);
+    assert.equal(readFileSync(file, 'utf8').includes(decryptApiSecret(saved!.tokenEncrypted)), false);
+
+    await assert.rejects(add(prisma, 'Braintech', 'https://crm.ejemplo.pe', 'https://api.ejemplo.pe', file), { code: 'EEXIST' });
+    fail = true;
+    await assert.rejects(add(prisma, 'Braintech', 'https://crm.ejemplo.pe', 'https://api.ejemplo.pe', join(dir, 'otro.env')), /base/);
+    assert.equal(existsSync(join(dir, 'otro.env')), false);
+  } finally {
+    if (before === undefined) delete process.env.CREDENTIAL_ENCRYPTION_KEY; else process.env.CREDENTIAL_ENCRYPTION_KEY = before;
+  }
 });

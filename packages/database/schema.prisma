@@ -155,7 +155,6 @@ model Company {
   plan           Plan?              @relation(fields: [planId], references: [id], onDelete: SetNull)
   users          User[]
   tvDevices      TvDevice[]
-  crmConnections CrmConnection[]
   apiCredentials ApiCredential[]
   instances      WhatsAppInstance[]
   departments    Department[]
@@ -304,6 +303,7 @@ model User {
   reviewedPaymentRequests PaymentRequest[]
   announcementsCreated Announcement[]  @relation("AnnouncementAuthor")
   announcementReads    AnnouncementRead[] @relation("AnnouncementReader")
+  crmConnections       CrmConnectionUser[]
 
   @@index([companyId])
 }
@@ -1143,13 +1143,13 @@ model TvDevice {
   @@index([status, createdAt])
 }
 
-// CRM conectado a la empresa para el módulo «Formularios» (uno por fila: Braintech, Onclick…).
+// CRM conectado a la plataforma para el módulo «Formularios» (uno por fila: Braintech, Onclick…).
+// Sin companyId a propósito: las vendedoras están en empresas distintas.
 // Los interesados viven solo en el CRM: aquí no se guarda copia, solo cómo llegar a él.
 // Se crea con apps/api/src/forms/crm-connection.cli.ts.
 model CrmConnection {
   id              String   @id @default(uuid())
-  companyId       String
-  name            String
+  name            String   @unique
   baseUrl         String
   // AES-256-GCM (encryptApiSecret). El token entra al CRM; el secreto firma lo que el CRM pide aquí.
   tokenEncrypted  String
@@ -1157,7 +1157,19 @@ model CrmConnection {
   active          Boolean  @default(true)
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
-  company         Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  users           CrmConnectionUser[]
+}
 
-  @@unique([companyId, name])
+// Cuenta que ese CRM habilitó por su correo (checkUser). Va por cuenta y no por correo: el registro es público
+// y no verifica el correo, así que otra cuenta nueva con el mismo correo no hereda el acceso.
+// Qué formularios ve lo sigue decidiendo el CRM; a quien no está aquí no se le pregunta.
+model CrmConnectionUser {
+  connectionId String
+  userId       String
+  createdAt    DateTime      @default(now())
+  connection   CrmConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([connectionId, userId])
+  @@index([userId])
 }

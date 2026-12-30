@@ -11,6 +11,9 @@ const PAGE_SIZE = 100;
 const MAX_PAGES = 5;
 const CACHE_MS = 60_000;
 
+// `insensitive` compara con ILIKE: sin esto, «_» o «%» en un correo harían de comodín.
+export const escapeLike = (value: string) => value.replace(/[\\%_]/g, '\\$&');
+
 type Page = { data: unknown[]; total: number };
 
 // Ventana hacia los formularios del CRM: nada de esto se guarda en BrainWSP. Quién ve y puede
@@ -29,26 +32,29 @@ export class FormsService {
     private readonly agentAccess: AgentAccessService,
   ) {}
 
-  // El correo sale de la base, no de la sesión: tiene que ser de un usuario activo de esta empresa.
+  // El correo sale de la base, no de la sesión: tiene que ser de un usuario activo.
   private async emailOf(user: JwtUser): Promise<string> {
     const found = await this.prisma.user.findFirst({
       where: { id: user.sub, companyId: user.companyId, active: true },
-      select: { email: true, role: true, company: { select: { licenseRenewsAt: true } } },
+      select: { email: true, role: true, company: { select: { active: true, licenseRenewsAt: true } } },
     });
     if (!found) throw new UnauthorizedException('Usuario desactivado');
+    if (!found.company.active) throw new ForbiddenException('La empresa está suspendida');
     // Misma regla que ModuleAccessGuard: con la licencia vencida no se entra a ningún módulo.
     if (found.role !== UserRole.SUPERADMIN && found.company.licenseRenewsAt && found.company.licenseRenewsAt < new Date()) throw new ForbiddenException('La licencia de la empresa venció');
     return found.email.toLowerCase();
   }
 
-  private connections(companyId: string) {
-    return this.prisma.crmConnection.findMany({ where: { companyId, active: true }, orderBy: { createdAt: 'asc' } });
+  // Las conexiones son de la plataforma; cada quien usa solo las de los CRM que habilitaron su
+  // cuenta (ver checkUser), esté en la empresa que esté.
+  private connections(userId: string) {
+    return this.prisma.crmConnection.findMany({ where: { active: true, users: { some: { userId } } }, orderBy: { createdAt: 'asc' } });
   }
 
   private async context(user: JwtUser, connectionId: string) {
     const [email, connection] = await Promise.all([
       this.emailOf(user),
-      this.prisma.crmConnection.findFirst({ where: { id: connectionId, companyId: user.companyId, active: true } }),
+      this.prisma.crmConnection.findFirst({ where: { id: connectionId, active: true, users: { some: { userId: user.sub } } } }),
     ]);
     if (!connection) throw new NotFoundException('Ya no está disponible');
     return { email, connection };
@@ -69,7 +75,7 @@ export class FormsService {
 
   // Los dos CRM se consultan a la vez; si uno no contesta, el otro sigue.
   async list(user: JwtUser) {
-    const connections = await this.connections(user.companyId);
+    const connections = await this.connections(user.sub);
     const email = await this.emailOf(user);
     const results = await Promise.allSettled(connections.map((connection) => this.loadForms(connection, email)));
     return {
@@ -80,8 +86,8 @@ export class FormsService {
 
   // null = algún CRM no contestó y no se sabe: el menú se queda como estaba.
   async hasForms(user: JwtUser): Promise<{ hasForms: boolean | null }> {
-    // Casi ninguna empresa tiene un CRM conectado: esa respuesta no sale de la base.
-    if (!(await this.prisma.crmConnection.count({ where: { companyId: user.companyId, active: true } }))) return { hasForms: false };
+    // Casi nadie está enlazado: esa respuesta no sale de la base y el CRM no se entera de su correo.
+    if (!(await this.prisma.crmConnectionUser.count({ where: { userId: user.sub, connection: { active: true } } }))) return { hasForms: false };
     const cached = this.access.get(user.sub);
     if (cached && Date.now() - cached.at < CACHE_MS) return { hasForms: cached.hasForms };
     const result = await this.list(user).catch((error) => {
@@ -159,14 +165,24 @@ export class FormsService {
     return mapResponse(item, connection.id, fields, (key) => this.logger.error(`CRM ${connection.id} envió el campo secreto «${key}»; se descartó`));
   }
 
-  // Lista con la que el CRM escoge al usuario de cada vendedora. Mismo criterio que
-  // «Equipo y agentes»: sin el personal de la plataforma.
-  async usersForCrm(connectionId: string) {
+  // El CRM comprueba un correo exacto al enlazar a una vendedora. No dice por qué no sirve, ni su
+  // empresa: aquí hay clientes que no son del dueño del CRM. Solo con `habilitar` (al guardar el
+  // enlace en el CRM) esa cuenta empieza a poder entrar; mirar la ficha no habilita a nadie.
+  async checkUser(connectionId: string, correo: string, habilitar: boolean) {
+    // El correo es único, pero la base distingue mayúsculas: si dos cuentas solo difieren en eso,
+    // no se elige una.
     const users = await this.prisma.user.findMany({
-      where: { company: { crmConnections: { some: { id: connectionId, active: true } } }, active: true, role: { not: UserRole.SUPERADMIN } },
-      select: { name: true, email: true },
-      orderBy: { name: 'asc' },
+      where: { email: { equals: escapeLike(correo.trim()), mode: 'insensitive' }, active: true, company: { active: true } },
+      select: { id: true, name: true },
+      take: 2,
     });
-    return { data: users.map((user) => ({ nombre: user.name, correo: user.email.toLowerCase() })) };
+    if (users.length !== 1) return { data: { existe: false, nombre: null, habilitado: false } };
+    const link = { connectionId, userId: users[0].id };
+    if (habilitar) {
+      await this.prisma.crmConnectionUser.createMany({ data: [link], skipDuplicates: true });
+      this.access.delete(link.userId);
+    }
+    const habilitado = habilitar || (await this.prisma.crmConnectionUser.count({ where: link })) > 0;
+    return { data: { existe: true, nombre: users[0].name, habilitado } };
   }
 }

@@ -15,7 +15,11 @@ async function bootstrap() {
   // algún adjunto necesita más margen.
   const bodyLimit = process.env.BODY_LIMIT || '25mb';
 
-  app.useBodyParser('json', { limit: bodyLimit });
+  // La firma del CRM se calcula sobre el cuerpo tal como llegó (ver CrmSignatureGuard).
+  const verify = (req: { url?: string; rawBody?: Buffer }, _res: unknown, buf: Buffer) => {
+    if (req.url?.startsWith('/api/integrations/crm/')) req.rawBody = buf;
+  };
+  app.useBodyParser('json', { limit: bodyLimit, verify });
   app.useBodyParser('urlencoded', { limit: bodyLimit, extended: true });
   app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
   // El widget de Clienera Chat se embebe en webs de terceros (dominio desconocido de
