@@ -34,7 +34,7 @@ type WaitingRow = {
   id: string; instanceId: string; departmentId: string | null; assignedUserId: string | null;
   name: string | null; pushName: string | null; phone: string | null; avatarUrl: string | null; isGroup: boolean;
   line: string; agent: string | null; lastId: string; type: string; body: string | null; caption: string | null; fileName: string | null;
-  since: Date;
+  lastAt: Date; since: Date;
 };
 
 // Tablero para el televisor de la oficina (/tv). Muestra datos de toda la empresa, así que es
@@ -193,7 +193,9 @@ export class TvController {
               ${this.lineFilter(settings, Prisma.sql`c."instanceId"`)} ${this.groupFilter(settings)}) AS "newChats"`,
     ]);
 
-    const inWindow = waitingRows.filter((row) => row.since >= windowStart);
+    // La ventana mira el ÚLTIMO mensaje, no el inicio de la espera: quien retoma hoy un chat
+    // con un mensaje viejo sin responder tiene que verse, no quedar escondido en el rezago.
+    const inWindow = waitingRows.filter((row) => row.lastAt >= windowStart);
     const waitingByUser = new Map<string, number>();
     for (const row of inWindow) if (row.assignedUserId) waitingByUser.set(row.assignedUserId, (waitingByUser.get(row.assignedUserId) || 0) + 1);
     // A quién se le cuenta cada respuesta: a quien la escribió en el panel; si salió del
@@ -337,7 +339,10 @@ export class TvController {
   // "Sin contestar" = el último mensaje del chat es del cliente. No se puede usar el estado
   // del chat: en la práctica nadie los cierra (2026-12-29: los 2083 de soporte seguían
   // abiertos). `since` = desde cuándo espera: el primer mensaje del cliente después de la
-  // última respuesta. Las llamadas no cuentan como mensaje ni como respuesta.
+  // última respuesta, sin retroceder más de 12 h desde su último mensaje. Sin ese tope, un
+  // «gracias» que nadie contestó hace un mes hacía que el mensaje de hoy contara como una
+  // espera de un mes y no saliera en la sala (2026-12-30). Las llamadas no cuentan como
+  // mensaje ni como respuesta.
   private waiting(companyId: string, settings: TvSettings, since: Date) {
     const departments = settings.departmentIds.length
       ? Prisma.sql`AND c."departmentId" IN (${Prisma.join(settings.departmentIds)})`
@@ -346,13 +351,13 @@ export class TvController {
       SELECT c.id, c."instanceId", c."departmentId", c."assignedUserId",
         ct.name, ct."pushName", ct.phone, ct."avatarUrl", (ct."waId" LIKE '%@g.us') AS "isGroup",
         i.name AS line, u.name AS agent,
-        lm.id AS "lastId", lm.type::text AS type, lm.body, lm.caption, lm."fileName", w.since
+        lm.id AS "lastId", lm.type::text AS type, lm.body, lm.caption, lm."fileName", lm.at AS "lastAt", w.since
       FROM "Conversation" c
       JOIN "Contact" ct ON ct.id = c."contactId"
       JOIN "WhatsAppInstance" i ON i.id = c."instanceId"
       LEFT JOIN "User" u ON u.id = c."assignedUserId"
       JOIN LATERAL (
-        SELECT m.id, m.type, m.body, m.caption, m."fileName", m.direction
+        SELECT m.id, m.type, m.body, m.caption, m."fileName", m.direction, m."createdAt" AS at
         FROM "Message" m
         WHERE m."conversationId" = c.id AND m.type <> 'CALL' AND m.deleted = false
         ORDER BY m."createdAt" DESC LIMIT 1
@@ -361,10 +366,10 @@ export class TvController {
         SELECT min(m2."createdAt") AS since
         FROM "Message" m2
         WHERE m2."conversationId" = c.id AND m2.direction = 'INBOUND' AND m2.type <> 'CALL' AND m2.deleted = false
-          AND m2."createdAt" > coalesce((
+          AND m2."createdAt" > GREATEST(coalesce((
             SELECT max(m3."createdAt") FROM "Message" m3
             WHERE m3."conversationId" = c.id AND m3.direction = 'OUTBOUND' AND m3.type <> 'CALL'
-          ), '-infinity'::timestamp)
+          ), '-infinity'::timestamp), lm.at - interval '12 hours')
       ) w ON true
       WHERE c."companyId" = ${companyId} AND c.archived = false AND c.status IN ('OPEN', 'PENDING')
         AND c."lastMessageAt" >= ${since}::timestamp
