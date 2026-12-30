@@ -22,13 +22,34 @@ export type TvWaiting = {
   isGroup: boolean; line: string; agent: string | null; lastMessageId: string; type: string; text: string | null; since: string;
 };
 
+// Chat que alguien está respondiendo ahora. `origin`: desde dónde salió la última respuesta.
+export type TvAttending = {
+  id: string; name: string | null; phone: string | null; avatarUrl: string | null; line: string; agent: string | null;
+  origin: 'panel' | 'phone' | 'auto'; at: string;
+};
+
+export type TvChatPreview = {
+  id: string; name: string | null; phone: string | null; avatarUrl: string | null; line: string; agent: string | null;
+  messages: Array<{ id: string; direction: string; type: string; text: string | null; hasMedia: boolean; at: string; by: string | null }>;
+};
+
+// El mensaje más reciente con foto o video: es lo que la vista previa enseña en grande.
+export function featuredMedia(messages: TvChatPreview['messages']) {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i];
+    if (message.hasMedia && (message.type === 'IMAGE' || message.type === 'VIDEO')) return message;
+  }
+  return null;
+}
+
 export type TvBoard = {
   serverTime: string;
   companyName: string;
   settings: TvSettings;
-  kpis: { waiting: number; longestSince: string | null; unassigned: number; backlog: number; attendedToday: number; newChatsToday: number; inboundToday: number; outboundToday: number };
+  kpis: { waiting: number; longestSince: string | null; unassigned: number; attending: number; askedToday: number; answeredOfAsked: number; firstReplySeconds: number | null; backlog: number; attendedToday: number; newChatsToday: number; inboundToday: number; outboundToday: number };
   waiting: TvWaiting[];
-  agents: Array<{ id: string; name: string; role: string; attended: number; messages: number; waiting: number }>;
+  attending: TvAttending[];
+  agents: Array<{ id: string; name: string; role: string; attended: number; fromPanel: number; fromPhone: number; messages: number; attending: number; newChats: number; waiting: number }>;
   calls: { total: number; answered: number; missed: number; declined: number };
   lines: Array<{ id: string; name: string; status: string; provider: string }>;
   hourly: Array<{ hour: string; inbound: number; outbound: number }>;
@@ -53,6 +74,20 @@ export function waitLabel(ms: number) {
   const hours = Math.floor(minutes / 60);
   if (hours < 24) return `${hours} h ${String(minutes % 60).padStart(2, '0')}`;
   return `${Math.floor(hours / 24)} d`;
+}
+
+// Duración corta para un indicador: "45 s", "12 min", "3 h 20".
+export function durationLabel(seconds: number | null | undefined) {
+  if (seconds == null) return '—';
+  return seconds < 60 ? `${Math.max(0, Math.round(seconds))} s` : waitLabel(seconds * 1000);
+}
+
+// La tabla de agentes tiene sitio para `limit` filas: primero las personas con más actividad,
+// pero sin dejar fuera las filas que no son una persona (sin asignar, automáticas).
+export function agentRows<T extends { role: string }>(agents: T[], limit: number): T[] {
+  const extras = agents.filter((agent) => agent.role === 'NONE' || agent.role === 'AUTO');
+  const people = agents.filter((agent) => !extras.includes(agent));
+  return [...people.slice(0, Math.max(0, limit - extras.length)), ...extras].slice(0, limit);
 }
 
 export function initials(name: string | null | undefined) {

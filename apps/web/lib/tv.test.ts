@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { bucketOf, clockLabel, displayName, hourlyLocal, initials, inQuietHours, maskPhone, previewText, toneFor, waitLabel } from './tv';
+import { bucketOf, clockLabel, displayName, hourlyLocal, initials, inQuietHours, maskPhone, previewText, toneFor, waitLabel, durationLabel, agentRows, featuredMedia } from './tv';
 
 const MIN = 60_000;
 
@@ -22,6 +22,14 @@ test('iniciales, color estable y teléfono oculto', () => {
   assert.equal(initials('kelmer'), 'KE');
   assert.equal(initials('🍗 Pollería El Mesón'), 'PE');
   assert.equal(initials(''), '#');
+  const msgs = [{ id: 'a', direction: 'INBOUND', type: 'IMAGE', text: null, hasMedia: true, at: '', by: null }, { id: 'b', direction: 'INBOUND', type: 'TEXT', text: 'x', hasMedia: false, at: '', by: null }];
+  assert.equal(featuredMedia(msgs)?.id, 'a');
+  assert.equal(featuredMedia([msgs[1]]), null);
+  assert.equal(durationLabel(null), '—');
+  assert.equal(durationLabel(45), '45 s');
+  assert.equal(durationLabel(720), '12 min');
+  const rows = [1, 2, 3, 4].map((n) => ({ role: 'AGENT', n })).concat([{ role: 'NONE', n: 9 }]);
+  assert.deepEqual(agentRows(rows, 3).map((r) => r.n), [1, 2, 9]);
   assert.equal(initials('+51 9•• ••• 412'), '#');
   assert.equal(toneFor('abc'), toneFor('abc'));
   assert.equal(maskPhone('51987654412'), '+51 9•• ••• 412');

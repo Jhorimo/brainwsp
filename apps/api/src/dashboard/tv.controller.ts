@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Put, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Put, Query, UseGuards, Param, NotFoundException } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Prisma, UserRole } from '@prisma/client';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -13,6 +13,22 @@ import { normalizeTvSettings, type TvSettings } from './tv-settings';
 // la sala de espera). Más allá es historia que nadie va a atender desde el televisor.
 const BACKLOG_DAYS = 30;
 const WAITING_LIMIT = 60;
+const ATTENDING_MINUTES = 15;
+const ATTENDING_LIMIT = 12;
+const PREVIEW_MESSAGES = 6;
+
+// De dónde salió una respuesta. `panel` lleva usuario; `auto` es el asistente o una
+// automatización; el resto (`phone`) se escribió en el teléfono de la línea o entró por la API.
+type Origin = 'panel' | 'phone' | 'auto';
+type ReplyRow = { cid: string; assigned: string | null; uid: string | null; origin: Origin; n: number };
+type AttendingRow = {
+  id: string; name: string | null; pushName: string | null; phone: string | null; avatarUrl: string | null;
+  line: string; assigned: string | null; assignedName: string | null; uid: string | null; senderName: string | null; origin: Origin; at: Date;
+};
+const ORIGIN_SQL = Prisma.sql`CASE
+  WHEN m."sentByUserId" IS NOT NULL THEN 'panel'
+  WHEN m.metadata->>'aiGenerated' IS NOT NULL OR m.metadata->>'flowId' IS NOT NULL OR m.metadata->>'callRejectReply' IS NOT NULL THEN 'auto'
+  ELSE 'phone' END`;
 
 type WaitingRow = {
   id: string; instanceId: string; departmentId: string | null; assignedUserId: string | null;
@@ -57,6 +73,45 @@ export class TvController {
     return { settings };
   }
 
+  // Vista previa de un chat (al pasar el cursor sobre una tarjeta): solo los últimos mensajes,
+  // para entender de qué va sin abrir el panel. El endpoint de conversaciones devuelve 500.
+  @Get('chat/:id')
+  async chat(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    const conversation = await this.prisma.conversation.findFirst({
+      where: { id, companyId: user.companyId },
+      select: {
+        id: true,
+        contact: { select: { name: true, pushName: true, phone: true, avatarUrl: true } },
+        instance: { select: { name: true } },
+        assignedUser: { select: { name: true } },
+      },
+    });
+    if (!conversation) throw new NotFoundException('Chat no encontrado');
+    const messages = await this.prisma.message.findMany({
+      where: { conversationId: id, companyId: user.companyId, deleted: false, type: { not: 'CALL' } },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: PREVIEW_MESSAGES,
+      select: { id: true, direction: true, type: true, body: true, caption: true, fileName: true, mediaUrl: true, createdAt: true, sentByUser: { select: { name: true } } },
+    });
+    return {
+      id: conversation.id,
+      name: conversation.contact.name || conversation.contact.pushName || null,
+      phone: conversation.contact.phone,
+      avatarUrl: conversation.contact.avatarUrl,
+      line: conversation.instance.name,
+      agent: conversation.assignedUser?.name ?? null,
+      messages: messages.reverse().map((message) => ({
+        id: message.id,
+        direction: message.direction,
+        type: message.type,
+        text: message.body || message.caption || message.fileName || null,
+        hasMedia: Boolean(message.mediaUrl),
+        at: message.createdAt.toISOString(),
+        by: message.sentByUser?.name ?? null,
+      })),
+    };
+  }
+
   // `from` = medianoche local de quien mira (igual que el resto del dashboard): "hoy" es el
   // día de Perú, no el de UTC.
   @Get()
@@ -71,13 +126,41 @@ export class TvController {
     const windowStart = new Date(now.getTime() - settings.windowHours * 3600_000);
     const backlogStart = new Date(Math.min(windowStart.getTime(), now.getTime() - BACKLOG_DAYS * 24 * 3600_000));
 
-    const [waitingRows, agentRows, users, callRows, lines, hourly, totals] = await Promise.all([
+    const attendingStart = new Date(now.getTime() - ATTENDING_MINUTES * 60_000);
+    const [waitingRows, replyRows, attendingRows, newByUser, firstReply, users, callRows, lines, hourly, totals] = await Promise.all([
       this.waiting(companyId, settings, backlogStart),
-      this.prisma.$queryRaw<{ uid: string; chats: number; messages: number }[]>`
-        SELECT m."sentByUserId" AS uid, count(DISTINCT m."conversationId")::int AS chats, count(*)::int AS messages
-        FROM "Message" m
-        WHERE m."companyId" = ${companyId} AND m."sentByUserId" IS NOT NULL AND m."createdAt" >= ${dayStart}::timestamp
+      // Respuestas de hoy por chat y origen. Solo una de cada tres lleva usuario (2026-12-30: en
+      // soporte, ninguna): el equipo contesta mucho desde el teléfono de la línea.
+      this.prisma.$queryRaw<ReplyRow[]>`
+        SELECT m."conversationId" AS cid, c."assignedUserId" AS assigned, m."sentByUserId" AS uid, ${ORIGIN_SQL} AS origin, count(*)::int AS n
+        FROM "Message" m JOIN "Conversation" c ON c.id = m."conversationId" JOIN "Contact" ct ON ct.id = m."contactId"
+        WHERE m."companyId" = ${companyId} AND m.direction = 'OUTBOUND' AND m.type <> 'CALL' AND m.deleted = false
+          AND m."createdAt" >= ${dayStart}::timestamp
+          ${this.lineFilter(settings, Prisma.sql`m."instanceId"`)} ${this.groupFilter(settings)}
+        GROUP BY 1, 2, 3, 4`,
+      this.attending(companyId, settings, attendingStart),
+      this.prisma.$queryRaw<{ uid: string | null; n: number }[]>`
+        SELECT c."assignedUserId" AS uid, count(*)::int AS n
+        FROM "Conversation" c JOIN "Contact" ct ON ct.id = c."contactId"
+        WHERE c."companyId" = ${companyId} AND c."createdAt" >= ${dayStart}::timestamp
+          ${this.lineFilter(settings, Prisma.sql`c."instanceId"`)} ${this.groupFilter(settings)}
         GROUP BY 1`,
+      // Primera respuesta: del primer mensaje del cliente hoy a la primera respuesta posterior.
+      this.prisma.$queryRaw<{ asked: number; answered: number; median: number | null }[]>`
+        WITH p AS (
+          SELECT m."conversationId" AS cid, min(m."createdAt") AS entered
+          FROM "Message" m JOIN "Contact" ct ON ct.id = m."contactId"
+          WHERE m."companyId" = ${companyId} AND m.direction = 'INBOUND' AND m.type <> 'CALL' AND m.deleted = false
+            AND m."createdAt" >= ${dayStart}::timestamp
+            ${this.lineFilter(settings, Prisma.sql`m."instanceId"`)} ${this.groupFilter(settings)}
+          GROUP BY 1
+        )
+        SELECT count(*)::int AS asked, count(r.at)::int AS answered,
+          (percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM r.at - p.entered)))::float8 AS median
+        FROM p LEFT JOIN LATERAL (
+          SELECT min(m2."createdAt") AS at FROM "Message" m2
+          WHERE m2."conversationId" = p.cid AND m2.direction = 'OUTBOUND' AND m2.type <> 'CALL' AND m2."createdAt" > p.entered
+        ) r ON true`,
       this.prisma.user.findMany({
         where: { companyId, active: true, role: { not: UserRole.SUPERADMIN } },
         select: { id: true, name: true, role: true },
@@ -113,7 +196,47 @@ export class TvController {
     const inWindow = waitingRows.filter((row) => row.since >= windowStart);
     const waitingByUser = new Map<string, number>();
     for (const row of inWindow) if (row.assignedUserId) waitingByUser.set(row.assignedUserId, (waitingByUser.get(row.assignedUserId) || 0) + 1);
-    const perf = new Map(agentRows.map((row) => [row.uid, row]));
+    // A quién se le cuenta cada respuesta: a quien la escribió en el panel; si salió del
+    // teléfono, a quien tiene el chat asignado (no hay otra pista de quién fue).
+    const AUTO = '__auto__';
+    const NOBODY = '__nobody__';
+    const tally = new Map<string, { chats: Set<string>; panel: Set<string>; phone: Set<string>; messages: number }>();
+    const slot = (key: string) => {
+      let entry = tally.get(key);
+      if (!entry) { entry = { chats: new Set(), panel: new Set(), phone: new Set(), messages: 0 }; tally.set(key, entry); }
+      return entry;
+    };
+    for (const row of replyRows) {
+      const entry = slot(row.origin === 'auto' ? AUTO : row.origin === 'panel' ? row.uid || NOBODY : row.assigned || NOBODY);
+      entry.chats.add(row.cid);
+      if (row.origin === 'panel') entry.panel.add(row.cid);
+      if (row.origin === 'phone') entry.phone.add(row.cid);
+      entry.messages += row.n;
+    }
+    const attendingByUser = new Map<string, number>();
+    for (const row of attendingRows) {
+      const key = row.origin === 'auto' ? AUTO : row.origin === 'panel' ? row.uid || NOBODY : row.assigned || NOBODY;
+      attendingByUser.set(key, (attendingByUser.get(key) || 0) + 1);
+    }
+    const newChats = new Map(newByUser.map((row) => [row.uid || NOBODY, row.n]));
+    const agentOf = (key: string, name: string, role: string, waiting: number) => ({
+      id: key,
+      name,
+      role,
+      attended: tally.get(key)?.chats.size ?? 0,
+      fromPanel: tally.get(key)?.panel.size ?? 0,
+      fromPhone: tally.get(key)?.phone.size ?? 0,
+      messages: tally.get(key)?.messages ?? 0,
+      attending: attendingByUser.get(key) ?? 0,
+      newChats: newChats.get(key) ?? 0,
+      waiting,
+    });
+    const unassignedWaiting = inWindow.filter((row) => !row.assignedUserId).length;
+    const extraRows = [
+      agentOf(NOBODY, 'Sin asignar', 'NONE', unassignedWaiting),
+      { ...agentOf(AUTO, 'Respuestas automáticas', 'AUTO', 0), newChats: 0 },
+    ].filter((row) => row.attended || row.attending || row.waiting || row.newChats);
+    const humanAttending = attendingRows.filter((row) => row.origin !== 'auto');
     const calls = { total: 0, answered: 0, missed: 0, declined: 0 };
     for (const row of callRows) {
       calls.total += row.n;
@@ -129,7 +252,11 @@ export class TvController {
       kpis: {
         waiting: inWindow.length,
         longestSince: inWindow[0]?.since.toISOString() ?? null,
-        unassigned: inWindow.filter((row) => !row.assignedUserId).length,
+        unassigned: unassignedWaiting,
+        attending: humanAttending.length,
+        askedToday: firstReply[0]?.asked ?? 0,
+        answeredOfAsked: firstReply[0]?.answered ?? 0,
+        firstReplySeconds: firstReply[0]?.median == null ? null : Math.round(firstReply[0].median),
         backlog: waitingRows.length - inWindow.length,
         attendedToday: totals[0]?.attended ?? 0,
         newChatsToday: totals[0]?.newChats ?? 0,
@@ -151,16 +278,22 @@ export class TvController {
         text: row.body || row.caption || row.fileName || null,
         since: row.since.toISOString(),
       })),
-      agents: users
-        .map((item) => ({
-          id: item.id,
-          name: item.name,
-          role: item.role,
-          attended: perf.get(item.id)?.chats ?? 0,
-          messages: perf.get(item.id)?.messages ?? 0,
-          waiting: waitingByUser.get(item.id) ?? 0,
-        }))
-        .sort((a, b) => b.attended - a.attended || b.waiting - a.waiting || a.name.localeCompare(b.name)),
+      attending: humanAttending.slice(0, ATTENDING_LIMIT).map((row) => ({
+        id: row.id,
+        name: row.name || row.pushName || null,
+        phone: row.phone,
+        avatarUrl: row.avatarUrl,
+        line: row.line,
+        agent: row.origin === 'panel' ? row.senderName : row.assignedName,
+        origin: row.origin,
+        at: row.at.toISOString(),
+      })),
+      agents: [
+        ...users
+          .map((item) => agentOf(item.id, item.name, item.role, waitingByUser.get(item.id) ?? 0))
+          .sort((a, b) => b.attended - a.attended || b.attending - a.attending || b.waiting - a.waiting || a.name.localeCompare(b.name)),
+        ...extraRows,
+      ],
       calls,
       lines,
       hourly: hourly.map((row) => ({ hour: row.hour.toISOString(), inbound: row.inbound, outbound: row.outbound })),
@@ -173,6 +306,32 @@ export class TvController {
 
   private groupFilter(settings: TvSettings) {
     return settings.includeGroups ? Prisma.empty : Prisma.sql`AND ct."waId" NOT LIKE '%@g.us'`;
+  }
+
+  // "En atención" = el último mensaje del chat es una respuesta nuestra de hace pocos minutos:
+  // la conversación sigue viva y alguien la lleva. Es lo que la sala de espera no enseña.
+  private attending(companyId: string, settings: TvSettings, since: Date) {
+    const departments = settings.departmentIds.length
+      ? Prisma.sql`AND c."departmentId" IN (${Prisma.join(settings.departmentIds)})`
+      : Prisma.empty;
+    return this.prisma.$queryRaw<AttendingRow[]>`
+      SELECT c.id, ct.name, ct."pushName", ct.phone, ct."avatarUrl", i.name AS line,
+        c."assignedUserId" AS assigned, u.name AS "assignedName", lm.uid, su.name AS "senderName", lm.origin, lm.at
+      FROM "Conversation" c
+      JOIN "Contact" ct ON ct.id = c."contactId"
+      JOIN "WhatsAppInstance" i ON i.id = c."instanceId"
+      LEFT JOIN "User" u ON u.id = c."assignedUserId"
+      JOIN LATERAL (
+        SELECT m.direction, m."sentByUserId" AS uid, m."createdAt" AS at, ${ORIGIN_SQL} AS origin
+        FROM "Message" m
+        WHERE m."conversationId" = c.id AND m.type <> 'CALL' AND m.deleted = false
+        ORDER BY m."createdAt" DESC LIMIT 1
+      ) lm ON true
+      LEFT JOIN "User" su ON su.id = lm.uid
+      WHERE c."companyId" = ${companyId} AND c.archived = false AND c."lastMessageAt" >= ${since}::timestamp
+        AND lm.direction = 'OUTBOUND' AND lm.at >= ${since}::timestamp
+        ${this.lineFilter(settings, Prisma.sql`c."instanceId"`)} ${departments} ${this.groupFilter(settings)}
+      ORDER BY lm.at DESC`;
   }
 
   // "Sin contestar" = el último mensaje del chat es del cliente. No se puede usar el estado

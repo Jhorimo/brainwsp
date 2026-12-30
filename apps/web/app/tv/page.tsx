@@ -7,8 +7,7 @@ import { AlertTriangle, Maximize, Mic, PhoneIncoming, PhoneMissed, PhoneOff, Set
 import { apiFetch, getStoredUser, getToken, mediaUrl, SOCKET_URL } from '@/lib/api';
 import {
   bucketOf, clockLabel, displayName, hourlyLocal, initials, inQuietHours, maskPhone, previewText, toneFor, waitLabel,
-  TV_TONE_LABELS, TV_VIEW_LABELS, type Bucket, type TvBoard, type TvSettings, type TvTone, type TvView, type TvWaiting,
-} from '@/lib/tv';
+  TV_TONE_LABELS, TV_VIEW_LABELS, type Bucket, type TvBoard, type TvSettings, type TvTone, type TvView, type TvWaiting, type TvChatPreview, durationLabel, agentRows, featuredMedia } from '@/lib/tv';
 import { playTvTone, unlockTvAudio } from '@/lib/tv-sound';
 import './tv.css';
 
@@ -49,7 +48,8 @@ const LINE_STATUS: Record<string, { label: string; tone: 'ok' | 'warn' | 'bad' }
   LOGGED_OUT: { label: 'Sesión cerrada', tone: 'bad' },
   ERROR: { label: 'Con error', tone: 'bad' },
 };
-const ROLE_LABELS: Record<string, string> = { OWNER: 'Propietario', ADMIN: 'Administrador', SUPERVISOR: 'Supervisor', AGENT: 'Agente' };
+const ROLE_LABELS: Record<string, string> = { OWNER: 'Propietario', ADMIN: 'Administrador', SUPERVISOR: 'Supervisor', AGENT: 'Agente', NONE: 'Chats sin agente', AUTO: 'Asistente y automatizaciones' };
+const ORIGIN_LABELS: Record<string, string> = { panel: 'panel', phone: 'teléfono', auto: 'automático' };
 const WAVE = Array.from({ length: 48 }, (_, i) => ({ h: Math.round(62 * (0.3 + 0.7 * Math.abs(Math.sin(i * 1.7) + Math.cos(i * 0.6)) / 2)), d: (i % 7) * 0.08 }));
 
 function Avatar({ name, src, size }: { name: string; src?: string | null; size: number }) {
@@ -58,6 +58,46 @@ function Avatar({ name, src, size }: { name: string; src?: string | null; size: 
   const style = { width: size, height: size, fontSize: Math.round(size * 0.37) };
   if (src && !broken) return <img className="tv-avatar" style={style} src={src} alt="" onError={() => setBroken(true)} />;
   return <div className="tv-avatar" style={{ ...style, background: toneFor(name) }} aria-hidden="true">{initials(name)}</div>;
+}
+
+const PREVIEW_OPEN_MS = 350;
+const PREVIEW_CLOSE_MS = 180;
+const PREVIEW_CACHE_MS = 20_000;
+
+function ChatPreview({ data, closing, maskPhone: mask }: { data: TvChatPreview | null; closing: boolean; maskPhone: boolean }) {
+  const media = data ? featuredMedia(data.messages) : null;
+  const name = data ? displayName(data.name, data.phone, mask) : '';
+  return (
+    <div className={`tv-preview-veil${closing ? ' tv-preview-out' : ''}`} aria-hidden="true">
+      <div className="tv-preview">
+        {!data && <div className="tv-preview-loading">Cargando…</div>}
+        {data && (
+          <>
+            <header>
+              <Avatar name={name} src={data.avatarUrl} size={64} />
+              <div><strong>{name}</strong><span>{data.line} · {data.agent || 'Sin asignar'}</span></div>
+            </header>
+            {media && (
+              <div className="tv-preview-media">
+                {media.type === 'VIDEO'
+                  ? <video src={mediaUrl(media.id)} autoPlay muted loop playsInline />
+                  : <img src={mediaUrl(media.id)} alt="" />}
+              </div>
+            )}
+            <div className="tv-preview-thread">
+              {data.messages.slice(media ? -3 : -6).map((message) => (
+                <div className={`tv-bubble tv-bubble-${message.direction === 'INBOUND' ? 'in' : 'out'}`} key={message.id}>
+                  <p>{previewText(message.type, message.text, false)}</p>
+                  <span>{message.direction === 'INBOUND' ? '' : `${message.by || 'Teléfono'} · `}{new Date(message.at).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit' })}</span>
+                </div>
+              ))}
+            </div>
+            <footer>Haz clic en la tarjeta para abrir el chat en el panel</footer>
+          </>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function Kpi({ label, value, unit, tone }: { label: string; value: string | number; unit?: string; tone?: 'brand' | 'bad' | 'ok' }) {
@@ -90,6 +130,39 @@ export default function TvPage() {
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const rotationPausedUntilRef = useRef(0);
   const refreshTimerRef = useRef<number | null>(null);
+
+  // Vista previa al pasar el cursor por un chat. Es para quien mira el tablero desde su
+  // computadora; en el televisor nadie tiene ratón. No recibe el cursor (se cierra al salir
+  // de la tarjeta), así que el clic en la tarjeta es lo que abre el chat en el panel.
+  const [preview, setPreview] = useState<{ id: string; data: TvChatPreview | null; closing: boolean } | null>(null);
+  const previewTimerRef = useRef<number | null>(null);
+  const previewCacheRef = useRef(new Map<string, { at: number; data: TvChatPreview }>());
+  const hoverChat = (id: string) => ({
+    onMouseEnter: () => {
+      if (settingsRef.current?.privacy.hideText) return;
+      rotationPausedUntilRef.current = Date.now() + ROTATION_PAUSE_MS;
+      if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = window.setTimeout(() => {
+        const cached = previewCacheRef.current.get(id);
+        const hit = cached && Date.now() - cached.at < PREVIEW_CACHE_MS ? cached.data : null;
+        setPreview({ id, data: hit, closing: false });
+        if (hit) return;
+        apiFetch<TvChatPreview>(`/dashboard/tv/chat/${id}`)
+          .then((data) => {
+            previewCacheRef.current.set(id, { at: Date.now(), data });
+            setPreview((current) => (current && current.id === id && !current.closing ? { ...current, data } : current));
+          })
+          .catch(() => setPreview((current) => (current?.id === id ? null : current)));
+      }, PREVIEW_OPEN_MS);
+    },
+    onMouseLeave: () => {
+      if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current);
+      setPreview((current) => (current ? { ...current, closing: true } : current));
+      previewTimerRef.current = window.setTimeout(() => setPreview(null), PREVIEW_CLOSE_MS);
+    },
+    onClick: () => { window.open(`/conversations?id=${id}`, '_blank', 'noopener'); },
+  });
+  useEffect(() => () => { if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current); }, []);
 
   const settings = board?.settings ?? null;
   settingsRef.current = settings;
@@ -291,6 +364,9 @@ export default function TvPage() {
   const longest = board.kpis.longestSince ? waitLabel(now - new Date(board.kpis.longestSince).getTime()) : '—';
   const [longestValue, ...longestUnit] = longest.split(' ');
   const topAttended = Math.max(1, ...board.agents.map((agent) => agent.attended));
+  const [replyValue, ...replyUnit] = durationLabel(board.kpis.firstReplySeconds).split(' ');
+  const tableAgents = agentRows(board.agents, 7);
+  const people = board.agents.filter((agent) => agent.role !== 'NONE' && agent.role !== 'AUTO');
   const fresh = arrival ? now - arrival.at < ARRIVAL_FRESH_MS : false;
   const hours = hourlyLocal(board.hourly, new Date(now), 20);
   const peak = Math.max(1, ...hours.map((row) => Math.max(row.inbound, row.outbound)));
@@ -323,8 +399,9 @@ export default function TvPage() {
         <section className="tv-kpis">
           <Kpi label="Sin contestar" value={board.kpis.waiting} tone="brand" />
           <Kpi label="Espera más larga" value={longestValue} unit={longestUnit.join(' ')} tone={columns.urgente.length ? 'bad' : undefined} />
+          <Kpi label="En atención ahora" value={board.kpis.attending} tone="ok" />
           <Kpi label="Sin asignar" value={board.kpis.unassigned} />
-          <Kpi label="Atendidos hoy" value={board.kpis.attendedToday} tone="ok" />
+          <Kpi label="Atendidos hoy" value={board.kpis.attendedToday} />
           <Kpi label="Llamadas perdidas hoy" value={board.calls.missed} unit={`de ${board.calls.total}`} />
         </section>
 
@@ -342,7 +419,7 @@ export default function TvPage() {
                   {columns[bucket.key].slice(0, 3).map((item) => {
                     const name = displayName(item.name, item.phone, settings.privacy.maskPhone);
                     return (
-                      <article className={`tv-card${arrival?.convId === item.id && fresh ? ' tv-card-new' : ''}`} key={item.id}>
+                      <article className={`tv-card tv-hoverable${arrival?.convId === item.id && fresh ? ' tv-card-new' : ''}`} key={item.id} {...hoverChat(item.id)}>
                         <div className="tv-card-top">
                           <Avatar name={name} src={item.avatarUrl} size={54} />
                           <div className="tv-card-who"><strong>{name}</strong><span>{previewText(item.type, item.text, settings.privacy.hideText)}</span></div>
@@ -359,31 +436,38 @@ export default function TvPage() {
                 </div>
               ))}
               <aside className="tv-panel tv-agents-mini">
-                <h2>Agentes hoy</h2>
-                {board.agents.slice(0, 5).map((agent) => (
-                  <div className="tv-agent-row" key={agent.id}>
-                    <Avatar name={agent.name} size={52} />
-                    <div className="tv-agent-name"><strong>{agent.name}</strong><div className="tv-bar"><div style={{ width: `${(agent.attended / topAttended) * 100}%` }} /></div></div>
-                    <div className="tv-agent-num"><strong>{agent.attended}</strong><span>{agent.waiting} esperando</span></div>
-                  </div>
-                ))}
-                {board.agents.length === 0 && <div className="tv-empty">Sin agentes activos</div>}
+                <h2>En atención ahora <b>{board.kpis.attending}</b></h2>
+                {board.attending.slice(0, 5).map((item) => {
+                  const name = displayName(item.name, item.phone, settings.privacy.maskPhone);
+                  return (
+                    <div className="tv-agent-row tv-hoverable" key={item.id} {...hoverChat(item.id)}>
+                      <Avatar name={name} src={item.avatarUrl} size={52} />
+                      <div className="tv-agent-name"><strong>{name}</strong><span>{item.agent || item.line} · {ORIGIN_LABELS[item.origin]}</span></div>
+                      <div className="tv-agent-num"><span>hace</span><strong>{waitLabel(now - new Date(item.at).getTime()).replace('ahora', '0 min')}</strong></div>
+                    </div>
+                  );
+                })}
+                {board.attending.length === 0 && <div className="tv-empty">Nadie respondiendo en este momento</div>}
+                {board.kpis.attending > 5 && <div className="tv-more">y {board.kpis.attending - 5} más</div>}
               </aside>
             </div>
           )}
 
           {view === 'agentes' && (
             <div className="tv-panel tv-agents-full">
-              <div className="tv-table-head"><span>Agente</span><span>Chats atendidos hoy</span><span>Mensajes</span><span>Esperándolo</span></div>
-              {board.agents.slice(0, 7).map((agent) => (
+              <div className="tv-table-head"><span>Agente</span><span>Chats respondidos hoy</span><span>Panel</span><span>Teléfono</span><span>En atención</span><span>Nuevos</span><span>Esperando</span></div>
+              {tableAgents.map((agent) => (
                 <div className="tv-table-row" key={agent.id}>
                   <div className="tv-table-who"><Avatar name={agent.name} size={48} /><div><strong>{agent.name}</strong><span>{ROLE_LABELS[agent.role] || agent.role}</span></div></div>
                   <div className="tv-table-bar"><div className="tv-bar"><div style={{ width: `${(agent.attended / topAttended) * 100}%` }} /></div><strong>{agent.attended}</strong></div>
-                  <strong>{agent.messages}</strong>
+                  <strong className="tv-dim">{agent.fromPanel}</strong>
+                  <strong className="tv-dim">{agent.fromPhone}</strong>
+                  <strong className={agent.attending ? 'tv-ok' : ''}>{agent.attending}</strong>
+                  <strong>{agent.newChats}</strong>
                   <strong className={agent.waiting ? 'tv-bad' : ''}>{agent.waiting}</strong>
                 </div>
               ))}
-              <p className="tv-footnote">Cuenta lo respondido desde el panel; lo que se contesta desde el teléfono no queda a nombre de nadie.{board.agents.length > 7 ? ` Se muestran 7 de ${board.agents.length}.` : ''}</p>
+              <p className="tv-footnote">Lo contestado desde el teléfono se cuenta a quien tiene el chat asignado. «Nuevos» son los chats abiertos hoy.{people.length > tableAgents.filter((agent) => agent.role !== 'NONE' && agent.role !== 'AUTO').length ? ` Se muestran los ${tableAgents.length} con más actividad de ${people.length} agentes.` : ''}</p>
             </div>
           )}
 
@@ -415,7 +499,9 @@ export default function TvPage() {
                 <Kpi label="Mensajes de clientes" value={board.kpis.inboundToday} />
                 <Kpi label="Mensajes enviados" value={board.kpis.outboundToday} />
                 <Kpi label="Chats nuevos hoy" value={board.kpis.newChatsToday} />
-                <Kpi label={`Sin contestar hace más de ${settings.windowHours} h`} value={board.kpis.backlog} />
+                <Kpi label="Clientes respondidos" value={board.kpis.answeredOfAsked} unit={`de ${board.kpis.askedToday}`} tone="ok" />
+                <Kpi label="Primera respuesta (típica)" value={replyValue} unit={replyUnit.join(' ')} />
+                <Kpi label={`Pendientes de más de ${settings.windowHours} h`} value={board.kpis.backlog} />
               </div>
               <figure className="tv-panel tv-chart">
                 <figcaption><h2>Mensajes por hora</h2><span className="tv-legend"><i className="tv-serie-in" aria-hidden="true" />De clientes<i className="tv-serie-out" aria-hidden="true" />Enviados</span></figcaption>
@@ -442,6 +528,8 @@ export default function TvPage() {
             </div>
           )}
         </section>
+
+        {preview && <ChatPreview data={preview.data} closing={preview.closing} maskPhone={settings.privacy.maskPhone} />}
 
         <footer className="tv-strip">
           {arrival ? (
