@@ -305,7 +305,7 @@ export default function TvPage() {
       pumpPhoto();
     }
     if (!soundOnRef.current) return;
-    if (current.sound.enabled && (current.sound.onEvery === 'message' || !alreadyWaiting)) playTvTone(current.sound.tone, current.sound.volume);
+    if (current.sound.enabled && (current.sound.onEvery === 'message' || !alreadyWaiting)) playTvTone(current.sound.tone, audioElRef.current ? current.sound.volume * 0.3 : current.sound.volume);
     if (message.type === 'AUDIO' && message.mediaUrl && current.audio.autoplay && !inQuietHours(new Date(), current.audio.quietFrom, current.audio.quietTo)) {
       audioQueueRef.current.push({ id: message.id, name, line });
       pumpAudio();

@@ -24,8 +24,16 @@ const TONES: Record<TvTone, Array<{ freq: number; at: number; length: number; ty
   triple: [{ freq: 659, at: 0, length: 0.3, type: 'triangle' }, { freq: 831, at: 0.16, length: 0.3, type: 'triangle' }, { freq: 988, at: 0.32, length: 0.55, type: 'triangle' }],
 };
 
+// Varios mensajes que llegan juntos (un cliente que escribe tres líneas seguidas, o el
+// televisor que los recibe en tanda) no deben disparar el tono varias veces a la vez: las
+// notas se suman, saturan el parlante y suena a ruido. Un tono a la vez.
+const TONE_GAP_SECONDS = 1.6;
+let lastToneAt = -Infinity;
+
 export function playTvTone(tone: TvTone, volume: number) {
   if (!ctx || ctx.state !== 'running' || volume <= 0) return;
+  if (ctx.currentTime - lastToneAt < TONE_GAP_SECONDS) return;
+  lastToneAt = ctx.currentTime;
   const peak = 0.35 * Math.min(1, volume);
   for (const note of TONES[tone]) {
     const osc = ctx.createOscillator();
