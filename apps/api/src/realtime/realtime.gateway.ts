@@ -13,6 +13,7 @@ import { MessageDirection, MessageStatus, UserRole } from '@prisma/client';
 import type { Server, Socket } from 'socket.io';
 import { createCorsOriginValidator } from '../common/cors-origin';
 import { AgentAccessService } from '../common/services/agent-access.service';
+import { isActiveUser } from '../common/utils/active-user';
 import { hashApiSecret } from '../common/utils/secret';
 import type { WidgetConfiguration } from '../instances/instances.service';
 import { PrismaService } from '../prisma/prisma.service';
@@ -63,6 +64,10 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     if (!token) return client.disconnect(true);
     try {
       const user = await this.jwt.verifyAsync<JwtUser>(token, { secret: process.env.JWT_SECRET || 'development-only-secret-change-me' });
+      // Primero la sala propia y después la comprobación: si lo desactivan justo en medio,
+      // disconnectUser ya lo encuentra.
+      await client.join(`user:${user.sub}`);
+      if (!(await isActiveUser(this.prisma, user.sub))) return client.disconnect(true);
       client.data.user = user;
       this.registerAgentSocket(user.sub, client.id);
       // Every connection gets the general room (events that aren't tied to a single
@@ -160,6 +165,11 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     const set = this.agentSockets.get(userId) ?? new Set<string>();
     set.add(socketId);
     this.agentSockets.set(userId, set);
+  }
+
+  // Al desactivar a un usuario, corta lo que tenga abierto (todas sus pestañas y equipos).
+  disconnectUser(userId: string) {
+    this.server.in(`user:${userId}`).disconnectSockets(true);
   }
 
   emitToCompany(companyId: string, event: string, payload: unknown) {

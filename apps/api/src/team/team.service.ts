@@ -2,10 +2,14 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { UserRole } from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import { PrismaService } from '../prisma/prisma.service';
+import { RealtimeGateway } from '../realtime/realtime.gateway';
 
 @Injectable()
 export class TeamService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly realtime: RealtimeGateway,
+  ) {}
 
   async getCompanyProfile(companyId: string) {
     const company = await this.prisma.company.findUniqueOrThrow({ where: { id: companyId }, select: { id: true, name: true, slug: true, phone: true, signAgentName: true } });
@@ -138,7 +142,7 @@ export class TeamService {
     const departmentIds = input.departmentIds !== undefined ? [...new Set(input.departmentIds)] : undefined;
     if (departmentIds !== undefined) await this.assertDepartmentsBelongToCompany(companyId, departmentIds);
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const updated = await tx.user.update({
         where: { id: userId },
         data: {
@@ -158,6 +162,8 @@ export class TeamService {
       }
       return updated;
     });
+    if (input.active === false) this.realtime.disconnectUser(userId);
+    return result;
   }
 
   listDepartments(companyId: string) {

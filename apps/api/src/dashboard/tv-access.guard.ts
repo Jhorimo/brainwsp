@@ -5,6 +5,7 @@ import { UserRole } from '@prisma/client';
 import type { Request } from 'express';
 import { ROLES_KEY } from '../common/decorators/roles.decorator';
 import type { JwtUser } from '../common/types/jwt-user';
+import { isActiveUser } from '../common/utils/active-user';
 import { PrismaService } from '../prisma/prisma.service';
 import { tvDeviceSecret } from './tv-device';
 
@@ -33,6 +34,7 @@ export class TvAccessGuard implements CanActivate {
       user = await this.jwt.verifyAsync<JwtUser>(token, { secret: process.env.JWT_SECRET || 'development-only-secret-change-me' });
     } catch { /* no es de un usuario: puede ser de un televisor */ }
     if (user) {
+      if (!(await isActiveUser(this.prisma, user.sub))) throw new UnauthorizedException('Usuario desactivado');
       const roles = this.reflector.getAllAndOverride<UserRole[]>(ROLES_KEY, [context.getHandler(), context.getClass()]) ?? BOARD_ROLES;
       if (!roles.includes(user.role)) throw new ForbiddenException('No tienes permiso para ver el tablero.');
       request.user = user;
