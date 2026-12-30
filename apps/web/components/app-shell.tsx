@@ -504,9 +504,11 @@ export function AppShell({ title, subtitle, children, actions }: { title: string
             </div>
             <div className="topbar-actions">
               {/* Tablero para el televisor de la oficina: datos de toda la empresa, por eso no se
-                  ofrece a los agentes. Pestaña nueva: el TV queda con esa página y nada más. */}
+                  ofrece a los agentes. Se abre como ventana aparte (sin pestañas ni barra de
+                  direcciones), no como pestaña: así se puede arrastrar al televisor o compartir
+                  solo esa ventana. El nombre fijo evita abrir una segunda si ya hay una. */}
               {['OWNER', 'ADMIN', 'SUPERVISOR'].includes(identity.role) && (
-                <a className="icon-button" href="/tv" target="_blank" rel="noopener" aria-label="Proyectar en un televisor" title="Proyectar en un televisor"><Monitor size={19} /></a>
+                <button className="icon-button" type="button" aria-label="Proyectar en un televisor" title="Proyectar en un televisor" onClick={() => { window.open('/tv', 'brainwsp-tv', 'popup,width=1280,height=720')?.focus(); }}><Monitor size={19} /></button>
               )}
               <ThemeToggle />
               <AppointmentsBell />
