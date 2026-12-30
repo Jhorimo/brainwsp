@@ -14,6 +14,7 @@ import { ConversationsModule } from './conversations/conversations.module';
 import { CrmModule } from './crm/crm.module';
 import { DashboardModule } from './dashboard/dashboard.module';
 import { FeedbackModule } from './feedback/feedback.module';
+import { FormsModule } from './forms/forms.module';
 import { HealthModule } from './health/health.module';
 import { IncidentsModule } from './incidents/incidents.module';
 import { InstancesModule } from './instances/instances.module';
@@ -55,6 +56,7 @@ import { WidgetModule } from './widget/widget.module';
     MediaModule,
     TeamModule,
     CrmModule,
+    FormsModule,
     DashboardModule,
     FeedbackModule,
     IncidentsModule,

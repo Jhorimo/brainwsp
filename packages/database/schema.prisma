@@ -155,6 +155,7 @@ model Company {
   plan           Plan?              @relation(fields: [planId], references: [id], onDelete: SetNull)
   users          User[]
   tvDevices      TvDevice[]
+  crmConnections CrmConnection[]
   apiCredentials ApiCredential[]
   instances      WhatsAppInstance[]
   departments    Department[]
@@ -1140,4 +1141,23 @@ model TvDevice {
 
   @@index([companyId, status])
   @@index([status, createdAt])
+}
+
+// CRM conectado a la empresa para el módulo «Formularios» (uno por fila: Braintech, Onclick…).
+// Los interesados viven solo en el CRM: aquí no se guarda copia, solo cómo llegar a él.
+// Se crea con apps/api/src/forms/crm-connection.cli.ts.
+model CrmConnection {
+  id              String   @id @default(uuid())
+  companyId       String
+  name            String
+  baseUrl         String
+  // AES-256-GCM (encryptApiSecret). El token entra al CRM; el secreto firma lo que el CRM pide aquí.
+  tokenEncrypted  String
+  secretEncrypted String
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+  company         Company  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, name])
 }
