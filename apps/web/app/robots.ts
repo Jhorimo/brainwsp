@@ -12,7 +12,7 @@ export default function robots(): MetadataRoute.Robots {
       allow: ['/', '/login', '/register', '/privacidad', '/terminos'],
       disallow: [
         '/dashboard', '/conversations', '/instances', '/automations', '/team', '/incidents',
-        '/api-settings', '/feedback', '/crm', '/calendar', '/my-plan', '/admin',
+        '/api-settings', '/feedback', '/crm', '/calendar', '/my-plan', '/admin', '/tv',
       ],
     },
     sitemap: `${SITE_URL}/sitemap.xml`,

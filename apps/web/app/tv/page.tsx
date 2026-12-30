@@ -1,0 +1,588 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { io } from 'socket.io-client';
+import { AlertTriangle, Maximize, Mic, PhoneIncoming, PhoneMissed, PhoneOff, Settings, Volume2, VolumeX, X } from 'lucide-react';
+import { apiFetch, getStoredUser, getToken, mediaUrl, SOCKET_URL } from '@/lib/api';
+import {
+  bucketOf, clockLabel, displayName, hourlyLocal, initials, inQuietHours, maskPhone, previewText, toneFor, waitLabel,
+  TV_TONE_LABELS, TV_VIEW_LABELS, type Bucket, type TvBoard, type TvSettings, type TvTone, type TvView, type TvWaiting,
+} from '@/lib/tv';
+import { playTvTone, unlockTvAudio } from '@/lib/tv-sound';
+import './tv.css';
+
+// Tablero para el televisor de la oficina. Vive fuera del AppShell y de <Protected> a
+// propósito: en un televisor nadie mueve el mouse, y el cierre de sesión por inactividad lo
+// apagaría a los 20 minutos. Se dibuja sobre un lienzo fijo de 1920×1080 que se escala a la
+// pantalla, para que se vea igual en cualquier televisor.
+const STAGE_W = 1920;
+const STAGE_H = 1080;
+const REFRESH_MS = 30_000;
+const ARRIVAL_FRESH_MS = 12_000;
+const ROTATION_PAUSE_MS = 90_000;
+const ALL_VIEWS: TvView[] = ['espera', 'agentes', 'llamadas', 'resumen'];
+
+type Arrival = { key: string; convId: string; name: string; sub: string; avatarUrl: string | null; type: string; text: string; at: number };
+type AudioState = { name: string; line: string; current: number; duration: number; queued: number };
+type QueuedAudio = { id: string; name: string; line: string };
+type RealtimeEvent = {
+  message: { id: string; direction: string; type: string; body?: string | null; caption?: string | null; fileName?: string | null; mediaUrl?: string | null };
+  conversation: {
+    id: string; archived?: boolean; instanceId?: string; departmentId?: string | null;
+    instance?: { id: string; name: string } | null;
+    contact?: { name?: string | null; pushName?: string | null; phone?: string | null; waId?: string; avatarUrl?: string | null } | null;
+  };
+};
+
+const BUCKETS: Array<{ key: Bucket; title: string }> = [
+  { key: 'urgente', title: 'Urgente' },
+  { key: 'esperando', title: 'Esperando' },
+  { key: 'reciente', title: 'Recién llegados' },
+];
+const LINE_STATUS: Record<string, { label: string; tone: 'ok' | 'warn' | 'bad' }> = {
+  CONNECTED: { label: 'Conectada', tone: 'ok' },
+  CONNECTING: { label: 'Conectando', tone: 'warn' },
+  RECONNECTING: { label: 'Reconectando', tone: 'warn' },
+  QR_PENDING: { label: 'Falta escanear el QR', tone: 'bad' },
+  DISCONNECTED: { label: 'Desconectada', tone: 'bad' },
+  LOGGED_OUT: { label: 'Sesión cerrada', tone: 'bad' },
+  ERROR: { label: 'Con error', tone: 'bad' },
+};
+const ROLE_LABELS: Record<string, string> = { OWNER: 'Propietario', ADMIN: 'Administrador', SUPERVISOR: 'Supervisor', AGENT: 'Agente' };
+const WAVE = Array.from({ length: 48 }, (_, i) => ({ h: Math.round(62 * (0.3 + 0.7 * Math.abs(Math.sin(i * 1.7) + Math.cos(i * 0.6)) / 2)), d: (i % 7) * 0.08 }));
+
+function Avatar({ name, src, size }: { name: string; src?: string | null; size: number }) {
+  const [broken, setBroken] = useState(false);
+  useEffect(() => setBroken(false), [src]);
+  const style = { width: size, height: size, fontSize: Math.round(size * 0.37) };
+  if (src && !broken) return <img className="tv-avatar" style={style} src={src} alt="" onError={() => setBroken(true)} />;
+  return <div className="tv-avatar" style={{ ...style, background: toneFor(name) }} aria-hidden="true">{initials(name)}</div>;
+}
+
+function Kpi({ label, value, unit, tone }: { label: string; value: string | number; unit?: string; tone?: 'brand' | 'bad' | 'ok' }) {
+  return (
+    <div className="tv-kpi">
+      <div className="tv-kpi-label">{label}</div>
+      <div className={`tv-kpi-value${tone ? ` tv-${tone}` : ''}`}>{value}{unit && <span>{unit}</span>}</div>
+    </div>
+  );
+}
+
+export default function TvPage() {
+  const router = useRouter();
+  const [board, setBoard] = useState<TvBoard | null>(null);
+  const [error, setError] = useState('');
+  const [now, setNow] = useState(() => Date.now());
+  const [view, setView] = useState<TvView>('espera');
+  const [scale, setScale] = useState(1);
+  const [soundOn, setSoundOn] = useState(false);
+  const [arrival, setArrival] = useState<Arrival | null>(null);
+  const [audio, setAudio] = useState<AudioState | null>(null);
+  const [audioNote, setAudioNote] = useState('');
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [canConfigure, setCanConfigure] = useState(false);
+
+  const settingsRef = useRef<TvSettings | null>(null);
+  const soundOnRef = useRef(false);
+  const waitingIdsRef = useRef(new Set<string>());
+  const audioQueueRef = useRef<QueuedAudio[]>([]);
+  const audioElRef = useRef<HTMLAudioElement | null>(null);
+  const rotationPausedUntilRef = useRef(0);
+  const refreshTimerRef = useRef<number | null>(null);
+
+  const settings = board?.settings ?? null;
+  settingsRef.current = settings;
+  soundOnRef.current = soundOn;
+
+  const load = useCallback(async () => {
+    const midnight = new Date();
+    midnight.setHours(0, 0, 0, 0);
+    try {
+      const data = await apiFetch<TvBoard>(`/dashboard/tv?from=${encodeURIComponent(midnight.toISOString())}`);
+      waitingIdsRef.current = new Set(data.waiting.map((item) => item.id));
+      setBoard(data);
+      setError('');
+    } catch (err) {
+      if (!getToken()) { router.replace('/login'); return; }
+      setError(err instanceof Error ? err.message : 'No se pudo cargar el tablero');
+    }
+  }, [router]);
+
+  // Varios eventos seguidos (una ráfaga de mensajes) piden una sola recarga.
+  const scheduleRefresh = useCallback(() => {
+    if (refreshTimerRef.current) return;
+    refreshTimerRef.current = window.setTimeout(() => { refreshTimerRef.current = null; void load(); }, 1500);
+  }, [load]);
+
+  // Los audios suenan de a uno, en el orden en que llegaron.
+  const pumpAudio = useCallback(() => {
+    if (audioElRef.current) return;
+    const next = audioQueueRef.current.shift();
+    if (!next) { setAudio(null); return; }
+    const current = settingsRef.current;
+    const maxSeconds = current?.audio.maxSeconds ?? 60;
+    let tries = 0;
+    const start = () => {
+      const el = new Audio(mediaUrl(next.id));
+      let finished = false;
+      audioElRef.current = el;
+      el.preload = 'auto';
+      el.volume = current?.sound.volume ?? 0.7;
+      const done = (note?: string) => {
+        if (finished) return;
+        finished = true;
+        el.pause();
+        el.removeAttribute('src');
+        audioElRef.current = null;
+        if (note) setAudioNote(note);
+        setAudio(null);
+        window.setTimeout(pumpAudio, 600);
+      };
+      el.onloadedmetadata = () => {
+        if (Number.isFinite(el.duration) && el.duration > maxSeconds) done(`El audio de ${next.name} dura ${clockLabel(el.duration)}: pasa del límite y no se reproduce.`);
+      };
+      el.ontimeupdate = () => {
+        if (finished) return;
+        if (el.currentTime >= maxSeconds) { done(); return; }
+        setAudio({ name: next.name, line: next.line, current: el.currentTime, duration: Number.isFinite(el.duration) ? el.duration : 0, queued: audioQueueRef.current.length });
+      };
+      el.onended = () => done();
+      el.onerror = () => {
+        if (finished) return;
+        tries += 1;
+        // El archivo puede tardar un instante en quedar disponible: se reintenta antes de rendirse.
+        if (tries < 3) { finished = true; audioElRef.current = null; window.setTimeout(start, 2500); return; }
+        done(`No se pudo reproducir el audio de ${next.name}.`);
+      };
+      setAudioNote('');
+      setAudio({ name: next.name, line: next.line, current: 0, duration: 0, queued: audioQueueRef.current.length });
+      // Deja terminar el tono de aviso antes de que empiece la voz.
+      window.setTimeout(() => { if (!finished) el.play().catch(() => done('El navegador bloqueó el audio. Pulsa «Activar sonido».')); }, 900);
+    };
+    start();
+  }, []);
+
+  const handleMessage = useCallback((event: RealtimeEvent) => {
+    scheduleRefresh();
+    const current = settingsRef.current;
+    const { message, conversation } = event;
+    if (!current || message.direction !== 'INBOUND' || message.type === 'CALL' || conversation.archived) return;
+    const contact = conversation.contact;
+    if (contact?.waId?.endsWith('@g.us') && !current.includeGroups) return;
+    const instanceId = conversation.instance?.id ?? conversation.instanceId;
+    if (current.instanceIds.length && (!instanceId || !current.instanceIds.includes(instanceId))) return;
+    if (current.departmentIds.length && (!conversation.departmentId || !current.departmentIds.includes(conversation.departmentId))) return;
+
+    const name = displayName(contact?.name || contact?.pushName, contact?.phone, current.privacy.maskPhone);
+    const line = conversation.instance?.name || '';
+    const phone = contact?.phone ? (current.privacy.maskPhone ? maskPhone(contact.phone) : `+${contact.phone.replace(/\D/g, '')}`) : '';
+    const alreadyWaiting = waitingIdsRef.current.has(conversation.id);
+    waitingIdsRef.current.add(conversation.id);
+    setArrival({
+      key: message.id, convId: conversation.id, name, avatarUrl: contact?.avatarUrl ?? null, type: message.type, at: Date.now(),
+      sub: [phone && phone !== name ? phone : '', line].filter(Boolean).join(' · '),
+      text: previewText(message.type, message.body || message.caption || message.fileName, current.privacy.hideText),
+    });
+    if (!soundOnRef.current) return;
+    if (current.sound.enabled && (current.sound.onEvery === 'message' || !alreadyWaiting)) playTvTone(current.sound.tone, current.sound.volume);
+    if (message.type === 'AUDIO' && message.mediaUrl && current.audio.autoplay && !inQuietHours(new Date(), current.audio.quietFrom, current.audio.quietTo)) {
+      audioQueueRef.current.push({ id: message.id, name, line });
+      pumpAudio();
+    }
+  }, [pumpAudio, scheduleRefresh]);
+
+  useEffect(() => {
+    if (!getToken()) { router.replace('/login'); return; }
+    const role = getStoredUser<{ role?: string }>().role;
+    setCanConfigure(role === 'OWNER' || role === 'ADMIN');
+    void load();
+    const poll = window.setInterval(() => void load(), REFRESH_MS);
+    const tick = window.setInterval(() => setNow(Date.now()), 5000);
+    const socket = io(SOCKET_URL, { auth: { token: getToken() } });
+    socket.on('message.created', handleMessage);
+    socket.on('message.updated', scheduleRefresh);
+    socket.on('conversation.updated', scheduleRefresh);
+    socket.on('instance.updated', scheduleRefresh);
+    socket.on('connect', () => void load());
+    return () => {
+      window.clearInterval(poll);
+      window.clearInterval(tick);
+      socket.disconnect();
+      audioElRef.current?.pause();
+      audioElRef.current = null;
+      audioQueueRef.current = [];
+    };
+  }, [handleMessage, load, router, scheduleRefresh]);
+
+  useEffect(() => {
+    const fit = () => setScale(Math.min(window.innerWidth / STAGE_W, window.innerHeight / STAGE_H));
+    fit();
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
+  }, []);
+
+  // Evita que el televisor (o la laptop conectada) apague la pantalla.
+  useEffect(() => {
+    type Lock = { release: () => Promise<void> };
+    let lock: Lock | null = null;
+    const request = () => {
+      const api = (navigator as unknown as { wakeLock?: { request: (type: 'screen') => Promise<Lock> } }).wakeLock;
+      if (document.visibilityState === 'visible') api?.request('screen').then((value) => { lock = value; }).catch(() => {});
+    };
+    request();
+    document.addEventListener('visibilitychange', request);
+    return () => { document.removeEventListener('visibilitychange', request); void lock?.release().catch(() => {}); };
+  }, []);
+
+  const rotationViews = settings?.rotation.views?.length ? settings.rotation.views : ALL_VIEWS;
+  const rotationKey = `${settings?.rotation.enabled}|${settings?.rotation.seconds}|${rotationViews.join(',')}`;
+  useEffect(() => {
+    const current = settingsRef.current;
+    if (!current?.rotation.enabled || settingsOpen) return;
+    const views = current.rotation.views.length ? current.rotation.views : ALL_VIEWS;
+    const timer = window.setInterval(() => {
+      if (Date.now() < rotationPausedUntilRef.current) return;
+      setView((active) => views[(views.indexOf(active) + 1) % views.length]);
+    }, current.rotation.seconds * 1000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rotationKey, settingsOpen]);
+
+  const pickView = (next: TvView) => { rotationPausedUntilRef.current = Date.now() + ROTATION_PAUSE_MS; setView(next); };
+
+  const toggleSound = async () => {
+    if (soundOn) {
+      setSoundOn(false);
+      audioQueueRef.current = [];
+      audioElRef.current?.pause();
+      audioElRef.current = null;
+      setAudio(null);
+      return;
+    }
+    const ok = await unlockTvAudio();
+    setSoundOn(ok);
+    if (ok && settings) playTvTone(settings.sound.tone, settings.sound.volume);
+    if (!ok) setAudioNote('Este navegador no permitió activar el sonido.');
+  };
+
+  const columns = useMemo(() => {
+    const out: Record<Bucket, TvWaiting[]> = { urgente: [], esperando: [], reciente: [] };
+    if (!board) return out;
+    for (const item of board.waiting) out[bucketOf(new Date(item.since).getTime(), now, board.settings.warnMinutes, board.settings.urgentMinutes)].push(item);
+    // Lo recién llegado, primero lo último; el resto ya viene del más antiguo al más nuevo.
+    out.reciente.reverse();
+    return out;
+  }, [board, now]);
+
+  const clock = new Date(now).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit', hour12: false });
+  const stageStyle = { transform: `translate(-50%, -50%) scale(${scale})` };
+
+  if (!board || !settings) {
+    return (
+      <div className="tv-root" data-theme="light">
+        <div className="tv-stage tv-loading" style={stageStyle}>
+          {error ? <><AlertTriangle size={64} aria-hidden="true" /><p>{error}</p><button type="button" className="tv-button" onClick={() => void load()}>Reintentar</button></> : <p>Cargando el tablero…</p>}
+        </div>
+      </div>
+    );
+  }
+
+  const longest = board.kpis.longestSince ? waitLabel(now - new Date(board.kpis.longestSince).getTime()) : '—';
+  const [longestValue, ...longestUnit] = longest.split(' ');
+  const topAttended = Math.max(1, ...board.agents.map((agent) => agent.attended));
+  const fresh = arrival ? now - arrival.at < ARRIVAL_FRESH_MS : false;
+  const hours = hourlyLocal(board.hourly, new Date(now), 20);
+  const peak = Math.max(1, ...hours.map((row) => Math.max(row.inbound, row.outbound)));
+  const audioPercent = audio && audio.duration > 0 ? Math.min(100, (audio.current / audio.duration) * 100) : 0;
+
+  return (
+    <div className="tv-root" data-theme={settings.theme}>
+      <div className="tv-stage" style={stageStyle}>
+        <header className="tv-header">
+          <svg aria-hidden="true" width="50" height="50" viewBox="0 0 40 40"><rect width="40" height="40" rx="12" fill="#3c86ff" /><path d="M11 13h18a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H19l-6 5v-5h-2a3 3 0 0 1-3-3v-8a3 3 0 0 1 3-3z" fill="#fff" /></svg>
+          <div className="tv-title">{settings.title || board.companyName}</div>
+          <nav className="tv-tabs" aria-label="Vistas del tablero">
+            {ALL_VIEWS.map((item) => (
+              <button key={item} type="button" aria-pressed={view === item} onClick={() => pickView(item)}>{TV_VIEW_LABELS[item]}</button>
+            ))}
+          </nav>
+          <div className="tv-header-right">
+            <button type="button" className={`tv-sound${soundOn ? '' : ' tv-sound-off'}`} onClick={() => void toggleSound()}>
+              {soundOn ? <Volume2 size={24} aria-hidden="true" /> : <VolumeX size={24} aria-hidden="true" />}
+              {soundOn ? 'Sonido activo' : 'Activar sonido'}
+            </button>
+            {canConfigure && <button type="button" className="tv-icon" aria-label="Ajustes del tablero" title="Ajustes del tablero" onClick={() => setSettingsOpen(true)}><Settings size={24} /></button>}
+            <button type="button" className="tv-icon" aria-label="Pantalla completa" title="Pantalla completa" onClick={() => { if (document.fullscreenElement) void document.exitFullscreen(); else void document.documentElement.requestFullscreen().catch(() => {}); }}><Maximize size={24} /></button>
+            <div className="tv-clock">{clock}</div>
+          </div>
+        </header>
+
+        {error && <div className="tv-error" role="status"><AlertTriangle size={20} aria-hidden="true" /> Sin conexión con el servidor; se muestran los últimos datos. {error}</div>}
+
+        <section className="tv-kpis">
+          <Kpi label="Sin contestar" value={board.kpis.waiting} tone="brand" />
+          <Kpi label="Espera más larga" value={longestValue} unit={longestUnit.join(' ')} tone={columns.urgente.length ? 'bad' : undefined} />
+          <Kpi label="Sin asignar" value={board.kpis.unassigned} />
+          <Kpi label="Atendidos hoy" value={board.kpis.attendedToday} tone="ok" />
+          <Kpi label="Llamadas perdidas hoy" value={board.calls.missed} unit={`de ${board.calls.total}`} />
+        </section>
+
+        <section className="tv-body">
+          {view === 'espera' && (
+            <div className="tv-espera">
+              {BUCKETS.map((bucket) => (
+                <div className="tv-column" key={bucket.key}>
+                  <div className="tv-column-head">
+                    <span className={`tv-swatch tv-swatch-${bucket.key}`} aria-hidden="true" />
+                    <strong>{bucket.title}</strong>
+                    <span>{bucket.key === 'urgente' ? `más de ${settings.urgentMinutes} min` : bucket.key === 'esperando' ? `${settings.warnMinutes} a ${settings.urgentMinutes} min` : `menos de ${settings.warnMinutes} min`}</span>
+                    <b>{columns[bucket.key].length}</b>
+                  </div>
+                  {columns[bucket.key].slice(0, 3).map((item) => {
+                    const name = displayName(item.name, item.phone, settings.privacy.maskPhone);
+                    return (
+                      <article className={`tv-card${arrival?.convId === item.id && fresh ? ' tv-card-new' : ''}`} key={item.id}>
+                        <div className="tv-card-top">
+                          <Avatar name={name} src={item.avatarUrl} size={54} />
+                          <div className="tv-card-who"><strong>{name}</strong><span>{previewText(item.type, item.text, settings.privacy.hideText)}</span></div>
+                        </div>
+                        <div className="tv-card-foot">
+                          <span>{item.line} · <b>{item.agent || 'Sin asignar'}</b></span>
+                          <span className={`tv-wait tv-wait-${bucket.key}`}>{waitLabel(now - new Date(item.since).getTime())}</span>
+                        </div>
+                      </article>
+                    );
+                  })}
+                  {columns[bucket.key].length === 0 && <div className="tv-empty">Nadie aquí</div>}
+                  {columns[bucket.key].length > 3 && <div className="tv-more">y {columns[bucket.key].length - 3} más</div>}
+                </div>
+              ))}
+              <aside className="tv-panel tv-agents-mini">
+                <h2>Agentes hoy</h2>
+                {board.agents.slice(0, 5).map((agent) => (
+                  <div className="tv-agent-row" key={agent.id}>
+                    <Avatar name={agent.name} size={52} />
+                    <div className="tv-agent-name"><strong>{agent.name}</strong><div className="tv-bar"><div style={{ width: `${(agent.attended / topAttended) * 100}%` }} /></div></div>
+                    <div className="tv-agent-num"><strong>{agent.attended}</strong><span>{agent.waiting} esperando</span></div>
+                  </div>
+                ))}
+                {board.agents.length === 0 && <div className="tv-empty">Sin agentes activos</div>}
+              </aside>
+            </div>
+          )}
+
+          {view === 'agentes' && (
+            <div className="tv-panel tv-agents-full">
+              <div className="tv-table-head"><span>Agente</span><span>Chats atendidos hoy</span><span>Mensajes</span><span>Esperándolo</span></div>
+              {board.agents.slice(0, 7).map((agent) => (
+                <div className="tv-table-row" key={agent.id}>
+                  <div className="tv-table-who"><Avatar name={agent.name} size={48} /><div><strong>{agent.name}</strong><span>{ROLE_LABELS[agent.role] || agent.role}</span></div></div>
+                  <div className="tv-table-bar"><div className="tv-bar"><div style={{ width: `${(agent.attended / topAttended) * 100}%` }} /></div><strong>{agent.attended}</strong></div>
+                  <strong>{agent.messages}</strong>
+                  <strong className={agent.waiting ? 'tv-bad' : ''}>{agent.waiting}</strong>
+                </div>
+              ))}
+              <p className="tv-footnote">Cuenta lo respondido desde el panel; lo que se contesta desde el teléfono no queda a nombre de nadie.{board.agents.length > 7 ? ` Se muestran 7 de ${board.agents.length}.` : ''}</p>
+            </div>
+          )}
+
+          {view === 'llamadas' && (
+            <div className="tv-llamadas">
+              <div className="tv-panel">
+                <h2>Llamadas recibidas hoy</h2>
+                <div className="tv-calls">
+                  <div><PhoneIncoming size={34} aria-hidden="true" /><strong>{board.calls.answered}</strong><span>Contestadas</span></div>
+                  <div className="tv-bad"><PhoneMissed size={34} aria-hidden="true" /><strong>{board.calls.missed}</strong><span>Perdidas</span></div>
+                  <div><PhoneOff size={34} aria-hidden="true" /><strong>{board.calls.declined}</strong><span>Rechazadas</span></div>
+                </div>
+                <p className="tv-footnote">{board.calls.total === 0 ? 'Hoy todavía no entró ninguna llamada.' : `${Math.round((board.calls.answered / board.calls.total) * 100)} % de las ${board.calls.total} llamadas de hoy se contestó.`}</p>
+              </div>
+              <div className="tv-panel">
+                <h2>Líneas</h2>
+                {board.lines.slice(0, 7).map((line) => {
+                  const status = LINE_STATUS[line.status] || { label: line.status, tone: 'warn' as const };
+                  return <div className="tv-line" key={line.id}><strong>{line.name}</strong><span className={`tv-status tv-status-${status.tone}`}><i aria-hidden="true" />{status.label}</span></div>;
+                })}
+                {board.lines.length === 0 && <div className="tv-empty">Sin líneas activas</div>}
+              </div>
+            </div>
+          )}
+
+          {view === 'resumen' && (
+            <div className="tv-resumen">
+              <div className="tv-resumen-tiles">
+                <Kpi label="Mensajes de clientes" value={board.kpis.inboundToday} />
+                <Kpi label="Mensajes enviados" value={board.kpis.outboundToday} />
+                <Kpi label="Chats nuevos hoy" value={board.kpis.newChatsToday} />
+                <Kpi label={`Sin contestar hace más de ${settings.windowHours} h`} value={board.kpis.backlog} />
+              </div>
+              <figure className="tv-panel tv-chart">
+                <figcaption><h2>Mensajes por hora</h2><span className="tv-legend"><i className="tv-serie-in" aria-hidden="true" />De clientes<i className="tv-serie-out" aria-hidden="true" />Enviados</span></figcaption>
+                <div className="tv-plot" aria-hidden="true">
+                  <div className="tv-grid"><span>{peak}</span><span>{Math.round(peak / 2)}</span><span>0</span></div>
+                  <div className="tv-bars">
+                    {hours.map((row) => (
+                      <div className="tv-hour" key={row.hour} title={`${row.hour}:00 · ${row.inbound} de clientes, ${row.outbound} enviados`}>
+                        <div className="tv-pair">
+                          <div className="tv-serie-in" style={{ height: `${(row.inbound / peak) * 100}%` }} />
+                          <div className="tv-serie-out" style={{ height: `${(row.outbound / peak) * 100}%` }} />
+                        </div>
+                        <span>{row.hour} h</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+                <table className="sr-only">
+                  <caption>Mensajes por hora de hoy</caption>
+                  <thead><tr><th>Hora</th><th>De clientes</th><th>Enviados</th></tr></thead>
+                  <tbody>{hours.map((row) => <tr key={row.hour}><td>{row.hour}:00</td><td>{row.inbound}</td><td>{row.outbound}</td></tr>)}</tbody>
+                </table>
+              </figure>
+            </div>
+          )}
+        </section>
+
+        <footer className="tv-strip">
+          {arrival ? (
+            <div className={`tv-arrival${fresh ? ' tv-arrival-fresh' : ''}`} key={arrival.key} role="status">
+              <div className={fresh ? 'tv-pulse' : ''}><Avatar name={arrival.name} src={arrival.avatarUrl} size={110} /></div>
+              <div className="tv-arrival-copy">
+                <div className="tv-eyebrow">{fresh ? 'Mensaje nuevo' : 'Último mensaje'}{arrival.sub ? ` · ${arrival.sub}` : ''}</div>
+                <strong>{arrival.name}</strong>
+                <p>{arrival.text}</p>
+              </div>
+            </div>
+          ) : (
+            <div className="tv-arrival tv-arrival-idle"><div className="tv-arrival-copy"><div className="tv-eyebrow">En vivo</div><strong>Esperando mensajes</strong><p>Aquí aparece cada mensaje nuevo, con el nombre y la foto del cliente.</p></div></div>
+          )}
+          <div className="tv-audio">
+            {audio ? (
+              <>
+                <div className="tv-eyebrow"><Mic size={20} aria-hidden="true" /> Audio sonando · {audio.name}</div>
+                <div className="tv-wave" aria-hidden="true">{WAVE.map((bar, index) => <i key={index} style={{ height: bar.h, animationDelay: `${bar.d}s`, opacity: audio.duration > 0 && (index / WAVE.length) * 100 > audioPercent ? 0.45 : 1 }} />)}</div>
+                <p>{clockLabel(audio.current)}{audio.duration > 0 ? ` de ${clockLabel(audio.duration)}` : ''}{audio.line ? ` · ${audio.line}` : ''}{audio.queued ? ` · ${audio.queued} en cola` : ''}</p>
+              </>
+            ) : (
+              <>
+                <div className="tv-eyebrow"><Mic size={20} aria-hidden="true" /> Audios</div>
+                <strong>{!soundOn ? 'Sonido apagado' : !settings.audio.autoplay ? 'Reproducción desactivada' : inQuietHours(new Date(now), settings.audio.quietFrom, settings.audio.quietTo) ? 'Horario de silencio' : 'Listo para reproducir'}</strong>
+                <p>{audioNote || (!soundOn ? 'Pulsa «Activar sonido» para oír los avisos y los audios.' : `Los audios de hasta ${settings.audio.maxSeconds} s suenan solos al llegar.`)}</p>
+              </>
+            )}
+          </div>
+        </footer>
+      </div>
+
+      {settingsOpen && <SettingsDrawer current={settings} onClose={() => setSettingsOpen(false)} onSaved={() => { setSettingsOpen(false); void load(); }} />}
+    </div>
+  );
+}
+
+function SettingsDrawer({ current, onClose, onSaved }: { current: TvSettings; onClose: () => void; onSaved: () => void }) {
+  const [draft, setDraft] = useState<TvSettings>(current);
+  const [options, setOptions] = useState<{ instances: Array<{ id: string; name: string }>; departments: Array<{ id: string; name: string }> }>({ instances: [], departments: [] });
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    apiFetch<{ settings: TvSettings; instances: Array<{ id: string; name: string }>; departments: Array<{ id: string; name: string }> }>('/dashboard/tv/settings')
+      .then((data) => { setDraft(data.settings); setOptions({ instances: data.instances, departments: data.departments }); })
+      .catch((err) => setError(err instanceof Error ? err.message : 'No se pudieron cargar los ajustes'));
+  }, []);
+
+  const set = (patch: Partial<TvSettings>) => setDraft((value) => ({ ...value, ...patch }));
+  const toggleId = (key: 'instanceIds' | 'departmentIds', id: string) => set({ [key]: draft[key].includes(id) ? draft[key].filter((item) => item !== id) : [...draft[key], id] } as Partial<TvSettings>);
+  const toggleView = (item: TvView) => set({ rotation: { ...draft.rotation, views: draft.rotation.views.includes(item) ? draft.rotation.views.filter((value) => value !== item) : ALL_VIEWS.filter((value) => value === item || draft.rotation.views.includes(value)) } });
+  const number = (value: string, fallback: number) => (value.trim() === '' || Number.isNaN(Number(value)) ? fallback : Number(value));
+
+  const save = async () => {
+    setSaving(true);
+    setError('');
+    try {
+      await apiFetch('/dashboard/tv/settings', { method: 'PUT', body: JSON.stringify(draft) });
+      onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'No se pudieron guardar los ajustes');
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="tv-drawer-backdrop" onClick={onClose}>
+      <aside className="tv-drawer" role="dialog" aria-label="Ajustes del tablero" onClick={(event) => event.stopPropagation()}>
+        <div className="tv-drawer-head"><h2>Ajustes del tablero</h2><button type="button" className="tv-icon" aria-label="Cerrar" onClick={onClose}><X size={22} /></button></div>
+        <div className="tv-drawer-body">
+          <fieldset>
+            <legend>Apariencia</legend>
+            <label>Título en pantalla<input type="text" maxLength={60} placeholder="Nombre de la empresa" value={draft.title} onChange={(event) => set({ title: event.target.value })} /></label>
+            <label>Tema<select value={draft.theme} onChange={(event) => set({ theme: event.target.value as TvSettings['theme'] })}><option value="light">Claro</option><option value="dark">Oscuro</option></select></label>
+          </fieldset>
+
+          <fieldset>
+            <legend>Sonido de aviso</legend>
+            <label className="tv-check"><input type="checkbox" checked={draft.sound.enabled} onChange={(event) => set({ sound: { ...draft.sound, enabled: event.target.checked } })} />Sonar cuando llega un mensaje</label>
+            <label>Suena<select value={draft.sound.onEvery} onChange={(event) => set({ sound: { ...draft.sound, onEvery: event.target.value as 'message' | 'chat' } })}><option value="message">En cada mensaje nuevo</option><option value="chat">Solo cuando un cliente empieza a esperar</option></select></label>
+            <label>Tono
+              <span className="tv-inline">
+                <select value={draft.sound.tone} onChange={(event) => set({ sound: { ...draft.sound, tone: event.target.value as TvTone } })}>{(Object.keys(TV_TONE_LABELS) as TvTone[]).map((tone) => <option key={tone} value={tone}>{TV_TONE_LABELS[tone]}</option>)}</select>
+                <button type="button" className="tv-button tv-button-soft" onClick={() => void unlockTvAudio().then(() => playTvTone(draft.sound.tone, draft.sound.volume))}>Probar</button>
+              </span>
+            </label>
+            <label>Volumen: {Math.round(draft.sound.volume * 100)} %<input type="range" min={0} max={1} step={0.05} value={draft.sound.volume} onChange={(event) => set({ sound: { ...draft.sound, volume: Number(event.target.value) } })} /></label>
+          </fieldset>
+
+          <fieldset>
+            <legend>Audios de los clientes</legend>
+            <label className="tv-check"><input type="checkbox" checked={draft.audio.autoplay} onChange={(event) => set({ audio: { ...draft.audio, autoplay: event.target.checked } })} />Reproducir los audios al llegar</label>
+            <label>Duración máxima (segundos)<input type="number" min={5} max={600} value={draft.audio.maxSeconds} onChange={(event) => set({ audio: { ...draft.audio, maxSeconds: number(event.target.value, 60) } })} /></label>
+            <div className="tv-pair-fields">
+              <label>Silencio desde<input type="time" value={draft.audio.quietFrom || ''} onChange={(event) => set({ audio: { ...draft.audio, quietFrom: event.target.value || null } })} /></label>
+              <label>hasta<input type="time" value={draft.audio.quietTo || ''} onChange={(event) => set({ audio: { ...draft.audio, quietTo: event.target.value || null } })} /></label>
+            </div>
+            <p className="tv-hint">En el horario de silencio los audios no suenan; el tono de aviso sí. Deja las dos horas vacías para no usarlo.</p>
+          </fieldset>
+
+          <fieldset>
+            <legend>Sala de espera</legend>
+            <div className="tv-pair-fields">
+              <label>Amarillo a los (min)<input type="number" min={1} max={720} value={draft.warnMinutes} onChange={(event) => set({ warnMinutes: number(event.target.value, 5) })} /></label>
+              <label>Rojo a los (min)<input type="number" min={2} max={1440} value={draft.urgentMinutes} onChange={(event) => set({ urgentMinutes: number(event.target.value, 15) })} /></label>
+            </div>
+            <label>Mostrar lo que espera desde hace (horas)<input type="number" min={1} max={720} value={draft.windowHours} onChange={(event) => set({ windowHours: number(event.target.value, 72) })} /></label>
+            <label className="tv-check"><input type="checkbox" checked={draft.includeGroups} onChange={(event) => set({ includeGroups: event.target.checked })} />Incluir grupos de WhatsApp</label>
+          </fieldset>
+
+          <fieldset>
+            <legend>Líneas</legend>
+            <p className="tv-hint">Sin marcar ninguna se muestran todas.</p>
+            {options.instances.map((item) => <label className="tv-check" key={item.id}><input type="checkbox" checked={draft.instanceIds.includes(item.id)} onChange={() => toggleId('instanceIds', item.id)} />{item.name}</label>)}
+          </fieldset>
+
+          {options.departments.length > 0 && (
+            <fieldset>
+              <legend>Áreas</legend>
+              <p className="tv-hint">Sin marcar ninguna se muestran todas, también los chats sin área.</p>
+              {options.departments.map((item) => <label className="tv-check" key={item.id}><input type="checkbox" checked={draft.departmentIds.includes(item.id)} onChange={() => toggleId('departmentIds', item.id)} />{item.name}</label>)}
+            </fieldset>
+          )}
+
+          <fieldset>
+            <legend>Privacidad</legend>
+            <label className="tv-check"><input type="checkbox" checked={draft.privacy.hideText} onChange={(event) => set({ privacy: { ...draft.privacy, hideText: event.target.checked } })} />Ocultar el texto de los mensajes</label>
+            <label className="tv-check"><input type="checkbox" checked={draft.privacy.maskPhone} onChange={(event) => set({ privacy: { ...draft.privacy, maskPhone: event.target.checked } })} />Ocultar parte del teléfono</label>
+          </fieldset>
+
+          <fieldset>
+            <legend>Cambio automático de vista</legend>
+            <label className="tv-check"><input type="checkbox" checked={draft.rotation.enabled} onChange={(event) => set({ rotation: { ...draft.rotation, enabled: event.target.checked } })} />Rotar entre las vistas</label>
+            <label>Cada cuántos segundos<input type="number" min={8} max={600} value={draft.rotation.seconds} onChange={(event) => set({ rotation: { ...draft.rotation, seconds: number(event.target.value, 25) } })} /></label>
+            {ALL_VIEWS.map((item) => <label className="tv-check" key={item}><input type="checkbox" checked={draft.rotation.views.includes(item)} onChange={() => toggleView(item)} />{TV_VIEW_LABELS[item]}</label>)}
+          </fieldset>
+        </div>
+        {error && <p className="tv-drawer-error" role="alert">{error}</p>}
+        <div className="tv-drawer-foot"><button type="button" className="tv-button tv-button-soft" onClick={onClose}>Cancelar</button><button type="button" className="tv-button" disabled={saving} onClick={() => void save()}>{saving ? 'Guardando…' : 'Guardar'}</button></div>
+      </aside>
+    </div>
+  );
+}

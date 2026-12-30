@@ -33,6 +33,7 @@ import {
   ShieldCheck,
   User,
   UserPlus,
+  Monitor,
   Users,
   Wifi,
   X,
@@ -502,6 +503,11 @@ export function AppShell({ title, subtitle, children, actions }: { title: string
               </div>
             </div>
             <div className="topbar-actions">
+              {/* Tablero para el televisor de la oficina: datos de toda la empresa, por eso no se
+                  ofrece a los agentes. Pestaña nueva: el TV queda con esa página y nada más. */}
+              {['OWNER', 'ADMIN', 'SUPERVISOR'].includes(identity.role) && (
+                <a className="icon-button" href="/tv" target="_blank" rel="noopener" aria-label="Proyectar en un televisor" title="Proyectar en un televisor"><Monitor size={19} /></a>
+              )}
               <ThemeToggle />
               <AppointmentsBell />
               {actions}
