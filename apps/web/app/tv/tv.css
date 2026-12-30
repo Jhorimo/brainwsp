@@ -218,3 +218,60 @@
 .tv-device { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid #e7ebf2; border-radius: 10px; }
 .tv-device strong { display: block; font-size: 15px; } .tv-device span { font-size: 13px; color: #5a6781; }
 .tv-button-ghost { background: #fff; color: #a82a32; border: 1px solid #f0c9cc; padding: 8px 14px; font-size: 14px; }
+
+/* Televisores antiguos (el navegador de un LG webOS 6 es un Chromium 79): no dibujan `gap` en
+   cajas flex, así que aquí se repite cada separación con márgenes. Si agregas un `gap` en una
+   caja flex de este archivo, agrega aquí su equivalente. */
+@supports not (aspect-ratio: 1 / 1) {
+  .tv-root .tv-loading > * + * { margin-top: 24px; }
+  .tv-root .tv-header > * + * { margin-left: 24px; }
+  .tv-root .tv-tabs > * + * { margin-left: 6px; }
+  .tv-root .tv-header-right > * + * { margin-left: 14px; }
+  .tv-root .tv-sound > * + * { margin-left: 10px; }
+  .tv-root .tv-error > * + * { margin-left: 10px; }
+  .tv-root .tv-column > * + * { margin-top: 14px; }
+  .tv-root .tv-column-head > * + * { margin-left: 12px; }
+  .tv-root .tv-card-top > * + * { margin-left: 14px; }
+  .tv-root .tv-card-foot > * + * { margin-left: 12px; }
+  .tv-root .tv-agent-row > * + * { margin-left: 14px; }
+  .tv-root .tv-table-who > * + * { margin-left: 16px; }
+  .tv-root .tv-table-bar > * + * { margin-left: 18px; }
+  .tv-root .tv-calls > div > * + * { margin-top: 8px; }
+  .tv-root .tv-line > * + * { margin-left: 16px; }
+  .tv-root .tv-status > * + * { margin-left: 10px; }
+  .tv-root .tv-resumen > * + * { margin-top: 20px; }
+  .tv-root .tv-chart > * + * { margin-top: 14px; }
+  .tv-root .tv-legend > * + * { margin-left: 10px; }
+  .tv-root .tv-bars > * + * { margin-left: 14px; }
+  .tv-root .tv-pair > * + * { margin-left: 2px; }
+  .tv-root .tv-arrival > * + * { margin-left: 24px; }
+  .tv-root .tv-eyebrow > * + * { margin-left: 10px; }
+  .tv-root .tv-wave > * + * { margin-left: 5px; }
+  .tv-root .tv-drawer fieldset > * + * { margin-top: 12px; }
+  .tv-root .tv-drawer label > * + * { margin-top: 6px; }
+  .tv-root .tv-drawer .tv-check > * + * { margin-left: 10px; }
+  .tv-root .tv-inline > * + * { margin-left: 8px; }
+  .tv-root .tv-drawer-foot > * + * { margin-left: 10px; }
+  .tv-root .tv-preview > * + * { margin-top: 18px; }
+  .tv-root .tv-preview header > * + * { margin-left: 18px; }
+  .tv-root .tv-preview-thread > * + * { margin-top: 10px; }
+  .tv-root .tv-connect > * + * { margin-top: 26px; }
+  .tv-root .tv-connect-brand > * + * { margin-left: 18px; }
+  .tv-root .tv-connect-code > * + * { margin-left: 16px; }
+  .tv-root .tv-connect ol > * + * { margin-top: 14px; }
+  .tv-root .tv-connect li > * + * { margin-left: 18px; }
+  .tv-root .tv-device > * + * { margin-left: 12px; }
+  /* Icono seguido de texto suelto: el texto no es un elemento, la separación va en el icono. */
+  .tv-root .tv-sound > svg, .tv-root .tv-eyebrow > svg, .tv-root .tv-error > svg, .tv-root .tv-status > i, .tv-root .tv-drawer .tv-check > input { margin-right: 10px; }
+  .tv-root .tv-connect-brand > svg { margin-right: 18px; }
+  .tv-root .tv-legend i { margin-right: 10px; }
+  .tv-root .tv-header .tv-header-right, .tv-root .tv-column-head b { margin-left: auto; }
+  .tv-root .tv-header-right .tv-clock { margin-left: 20px; }
+  .tv-root .tv-legend i { margin-left: 26px; }
+  .tv-root .tv-legend i:first-child { margin-left: 16px; }
+  .tv-root .tv-preview .tv-preview-thread { margin-top: 4px; }
+  .tv-root .tv-connect h1 { margin-top: 26px; }
+  .tv-root .tv-connect ol { margin-top: 36px; }
+  .tv-root .tv-connect .tv-connect-note { margin-top: 32px; }
+  .tv-root .tv-connect-code .tv-connect-gap { margin-left: 50px; }
+}
