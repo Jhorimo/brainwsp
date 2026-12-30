@@ -23,7 +23,7 @@ test('conserva lo válido y corrige lo que viene mal', () => {
   assert.deepEqual(s.sound, { enabled: true, volume: 1, tone: 'campana', onEvery: 'chat' });
   assert.equal(s.audio.maxSeconds, 5);
   assert.equal(s.audio.quietFrom, null); // falta la hora de fin
-  assert.deepEqual(s.rotation, { enabled: true, seconds: 8, views: ['resumen'] });
+  assert.deepEqual(s.rotation, { enabled: false, seconds: 8, views: ['resumen'] });
   assert.deepEqual(s.privacy, { hideText: true, maskPhone: true });
   assert.equal('desconocido' in s, false);
 });

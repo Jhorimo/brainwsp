@@ -240,11 +240,18 @@ export class TvController {
   }
 
   // Foto de un cliente, para mostrarla en grande al llegar. Como con los audios: solo lo que
-  // el tablero enseña (imágenes entrantes), nada de documentos ni videos.
+  // el tablero enseña (imágenes entrantes), nada de documentos.
   @Get('image/:messageId')
   @AllowTvDevice()
   async image(@CurrentUser() user: JwtUser, @Param('messageId') messageId: string, @Req() req: Request, @Res() res: Response) {
     await streamMessageMedia(this.prisma, this.storage, { id: messageId, companyId: user.companyId, type: 'IMAGE', direction: 'INBOUND' }, req, res);
+  }
+
+  // Video de un cliente, para reproducirlo solo al llegar (igual que las fotos).
+  @Get('video/:messageId')
+  @AllowTvDevice()
+  async video(@CurrentUser() user: JwtUser, @Param('messageId') messageId: string, @Req() req: Request, @Res() res: Response) {
+    await streamMessageMedia(this.prisma, this.storage, { id: messageId, companyId: user.companyId, type: 'VIDEO', direction: 'INBOUND' }, req, res);
   }
 
   // `from` = medianoche local de quien mira (igual que el resto del dashboard): "hoy" es el

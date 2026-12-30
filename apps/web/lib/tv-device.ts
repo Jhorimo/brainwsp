@@ -64,6 +64,10 @@ export function tvImageUrl(messageId: string) {
   return `${API_URL}/dashboard/tv/image/${messageId}?token=${encodeURIComponent(tvDeviceToken() ?? '')}`;
 }
 
+export function tvVideoUrl(messageId: string) {
+  return `${API_URL}/dashboard/tv/video/${messageId}?token=${encodeURIComponent(tvDeviceToken() ?? '')}`;
+}
+
 export function tvMediaUrl(messageId: string) {
   return `${API_URL}/dashboard/tv/media/${messageId}?token=${encodeURIComponent(tvDeviceToken() ?? '')}`;
 }

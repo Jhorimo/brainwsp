@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { io } from 'socket.io-client';
 import { AlertTriangle, Maximize, Mic, PhoneIncoming, PhoneMissed, PhoneOff, Settings, Volume2, VolumeX, X } from 'lucide-react';
 import { apiFetch, getStoredUser, getToken, mediaUrl, pinSessionToWindow, SOCKET_URL } from '@/lib/api';
-import { clearTvDevice, pollTvDevice, requestTvCode, TvDeviceGone, tvDeviceFetch, tvDeviceToken, tvImageUrl, tvMediaUrl } from '@/lib/tv-device';
+import { clearTvDevice, pollTvDevice, requestTvCode, TvDeviceGone, tvDeviceFetch, tvDeviceToken, tvImageUrl, tvMediaUrl, tvVideoUrl } from '@/lib/tv-device';
 import {
   bucketOf, clockLabel, displayName, hourlyLocal, initials, inQuietHours, maskPhone, previewText, toneFor, waitLabel,
   TV_TONE_LABELS, TV_VIEW_LABELS, type Bucket, type TvBoard, type TvSettings, type TvTone, type TvView, type TvWaiting, type TvChatPreview, durationLabel, agentRows, featuredMedia } from '@/lib/tv';
@@ -27,10 +27,10 @@ const ARRIVAL_FRESH_MS = 12_000;
 const ROTATION_PAUSE_MS = 90_000;
 const ALL_VIEWS: TvView[] = ['espera', 'agentes', 'llamadas', 'resumen'];
 
-type Arrival = { key: string; convId: string; name: string; sub: string; avatarUrl: string | null; type: string; text: string; at: number };
+type Arrival = { key: string; convId: string; name: string; sub: string; avatarUrl: string | null; type: string; text: string; at: number; count: number };
 type AudioState = { name: string; line: string; current: number; duration: number; queued: number };
 type QueuedAudio = { id: string; name: string; line: string };
-type TvPhoto = { id: string; name: string; sub: string; avatarUrl: string | null; caption: string };
+type TvPhoto = { kind: 'image' | 'video'; id: string; name: string; sub: string; avatarUrl: string | null; caption: string };
 
 type RealtimeEvent = {
   message: { id: string; direction: string; type: string; body?: string | null; caption?: string | null; fileName?: string | null; mediaUrl?: string | null };
@@ -69,6 +69,8 @@ function Avatar({ name, src, size }: { name: string; src?: string | null; size: 
 
 const PREVIEW_OPEN_MS = 350;
 const PREVIEW_CLOSE_MS = 180;
+// Dos mensajes del mismo chat cuentan como «seguidos» si no pasan más de 3 minutos entre ellos.
+const STREAK_MS = 3 * 60_000;
 const PREVIEW_CACHE_MS = 20_000;
 
 function ChatPreview({ data, closing, maskPhone: mask }: { data: TvChatPreview | null; closing: boolean; maskPhone: boolean }) {
@@ -132,6 +134,8 @@ export default function TvPage() {
   const [photo, setPhoto] = useState<(TvPhoto & { seconds: number; closing: boolean }) | null>(null);
   const photoQueueRef = useRef<TvPhoto[]>([]);
   const photoTimerRef = useRef<number | null>(null);
+  const videoElRef = useRef<HTMLVideoElement | null>(null);
+  const streakRef = useRef({ convId: '', count: 0, at: 0 });
   const [mode, setMode] = useState<Mode | null>(null);
   const modeRef = useRef<Mode | null>(null);
   modeRef.current = mode;
@@ -247,6 +251,8 @@ export default function TvPage() {
         if (tries < 3) { finished = true; audioElRef.current = null; window.setTimeout(start, 2500); return; }
         done(`No se pudo reproducir el audio de ${next.name}.`);
       };
+      // La voz manda: si hay un video abierto, sigue en silencio.
+      if (videoElRef.current) videoElRef.current.muted = true;
       setAudioNote('');
       setAudio({ name: next.name, line: next.line, current: 0, duration: 0, queued: audioQueueRef.current.length });
       // Deja terminar el tono de aviso antes de que empiece la voz.
@@ -264,13 +270,16 @@ export default function TvPage() {
     if (photoTimerRef.current) return;
     const next = photoQueueRef.current.shift();
     if (!next) return;
-    const seconds = settingsRef.current?.images?.seconds ?? 5;
-    setPhoto({ ...next, seconds, closing: false });
-    rotationPausedUntilRef.current = Math.max(rotationPausedUntilRef.current, Date.now() + seconds * 1000 + 2000);
+    // Una foto se queda los segundos configurados. Un video se cierra al terminar; aquí solo
+    // va el tope (duración máxima) y, en la barra, 0 hasta conocer cuánto dura.
+    const video = next.kind === 'video';
+    const limit = video ? settingsRef.current?.videos?.maxSeconds ?? 30 : settingsRef.current?.images?.seconds ?? 5;
+    setPhoto({ ...next, seconds: video ? 0 : limit, closing: false });
+    rotationPausedUntilRef.current = Math.max(rotationPausedUntilRef.current, Date.now() + limit * 1000 + 2000);
     photoTimerRef.current = window.setTimeout(() => {
       setPhoto((current) => (current ? { ...current, closing: true } : current));
       photoTimerRef.current = window.setTimeout(() => { photoTimerRef.current = null; setPhoto(null); pumpPhoto(); }, PREVIEW_CLOSE_MS);
-    }, seconds * 1000);
+    }, limit * 1000);
   }, []);
   const skipPhoto = useCallback(() => {
     if (photoTimerRef.current) window.clearTimeout(photoTimerRef.current);
@@ -278,6 +287,28 @@ export default function TvPage() {
     setPhoto(null);
     pumpPhoto();
   }, [pumpPhoto]);
+
+  // Video abierto: arranca solo, con sonido si el tablero lo tiene activo y no hay un audio
+  // de cliente sonando. Si el navegador no deja sonar, se reproduce en silencio; si a los
+  // 12 s no avanzó (formato que este navegador no reproduce), se salta.
+  const videoId = photo?.kind === 'video' ? photo.id : '';
+  useEffect(() => {
+    const el = videoElRef.current;
+    if (!videoId || !el) return;
+    const maxSeconds = settingsRef.current?.videos?.maxSeconds ?? 30;
+    el.volume = settingsRef.current?.sound.volume ?? 0.7;
+    el.muted = !soundOnRef.current || Boolean(audioElRef.current);
+    const play = el.play();
+    if (play) play.catch(() => { el.muted = true; const again = el.play(); if (again) again.catch(() => {}); });
+    const onMeta = () => {
+      if (!Number.isFinite(el.duration)) return;
+      const seconds = Math.max(1, Math.min(el.duration, maxSeconds));
+      setPhoto((current) => (current && current.id === videoId && !current.seconds ? { ...current, seconds } : current));
+    };
+    el.addEventListener('loadedmetadata', onMeta);
+    const watchdog = window.setTimeout(() => { if (el.currentTime === 0) skipPhoto(); }, 12_000);
+    return () => { window.clearTimeout(watchdog); el.removeEventListener('loadedmetadata', onMeta); el.pause(); };
+  }, [videoId, skipPhoto]);
 
   const handleMessage = useCallback((event: RealtimeEvent) => {
     scheduleRefresh();
@@ -295,13 +326,20 @@ export default function TvPage() {
     const phone = contact?.phone ? (current.privacy.maskPhone ? maskPhone(contact.phone) : `+${contact.phone.replace(/\D/g, '')}`) : '';
     const alreadyWaiting = waitingIdsRef.current.has(conversation.id);
     waitingIdsRef.current.add(conversation.id);
+    // Mensajes seguidos del mismo chat: el aviso lleva la cuenta para que se note que el
+    // cliente está escribiendo varios.
+    const streak = streakRef.current;
+    const count = streak.convId === conversation.id && Date.now() - streak.at < STREAK_MS ? streak.count + 1 : 1;
+    streakRef.current = { convId: conversation.id, count, at: Date.now() };
     setArrival({
-      key: message.id, convId: conversation.id, name, avatarUrl: contact?.avatarUrl ?? null, type: message.type, at: Date.now(),
+      count, key: message.id, convId: conversation.id, name, avatarUrl: contact?.avatarUrl ?? null, type: message.type, at: Date.now(),
       sub: [phone && phone !== name ? phone : '', line].filter(Boolean).join(' · '),
       text: previewText(message.type, message.body || message.caption || message.fileName, current.privacy.hideText),
     });
-    if (message.type === 'IMAGE' && message.mediaUrl && current.images?.autoShow !== false && !current.privacy.hideText) {
-      if (photoQueueRef.current.length < 8) photoQueueRef.current.push({ id: message.id, name, sub: line, avatarUrl: contact?.avatarUrl ?? null, caption: message.caption || '' });
+    const showImage = message.type === 'IMAGE' && current.images?.autoShow !== false;
+    const showVideo = message.type === 'VIDEO' && current.videos?.autoShow !== false;
+    if ((showImage || showVideo) && message.mediaUrl && !current.privacy.hideText) {
+      if (photoQueueRef.current.length < 8) photoQueueRef.current.push({ kind: showVideo ? 'video' : 'image', id: message.id, name, sub: line, avatarUrl: contact?.avatarUrl ?? null, caption: message.caption || '' });
       pumpPhoto();
     }
     if (!soundOnRef.current) return;
@@ -630,11 +668,15 @@ export default function TvPage() {
             <div className="tv-preview tv-photo">
               <header>
                 <Avatar name={photo.name} src={photo.avatarUrl} size={72} />
-                <div><strong>{photo.name}</strong><span>Envió una foto{photo.sub ? ` · ${photo.sub}` : ''}</span></div>
+                <div><strong>{photo.name}</strong><span>{photo.kind === 'video' ? 'Envió un video' : 'Envió una foto'}{photo.sub ? ` · ${photo.sub}` : ''}</span></div>
               </header>
-              <div className="tv-photo-frame"><img src={mode === 'device' ? tvImageUrl(photo.id) : mediaUrl(photo.id)} alt="" onError={skipPhoto} /></div>
+              <div className="tv-photo-frame">
+                {photo.kind === 'video'
+                  ? <video ref={videoElRef} key={photo.id} src={mode === 'device' ? tvVideoUrl(photo.id) : mediaUrl(photo.id)} playsInline preload="auto" onEnded={skipPhoto} onError={skipPhoto} />
+                  : <img src={mode === 'device' ? tvImageUrl(photo.id) : mediaUrl(photo.id)} alt="" onError={skipPhoto} />}
+              </div>
               {photo.caption && <p className="tv-photo-caption">{photo.caption}</p>}
-              <div className="tv-photo-timer" aria-hidden="true"><div style={{ animationDuration: `${photo.seconds}s` }} /></div>
+              <div className="tv-photo-timer" aria-hidden="true">{photo.seconds > 0 && <div style={{ animationDuration: `${photo.seconds}s` }} />}</div>
             </div>
           </div>
         )}
@@ -654,9 +696,12 @@ export default function TvPage() {
         <footer className="tv-strip">
           {arrival ? (
             <div className={`tv-arrival${fresh ? ' tv-arrival-fresh' : ''}`} key={arrival.key} role="status">
-              <div className={fresh ? 'tv-pulse' : ''}><Avatar name={arrival.name} src={arrival.avatarUrl} size={110} /></div>
+              <div className={`tv-arrival-avatar${fresh ? ' tv-pulse' : ''}`}>
+                <Avatar name={arrival.name} src={arrival.avatarUrl} size={110} />
+                {arrival.count > 1 && <b className="tv-arrival-count">{arrival.count > 99 ? '99+' : arrival.count}</b>}
+              </div>
               <div className="tv-arrival-copy">
-                <div className="tv-eyebrow">{fresh ? 'Mensaje nuevo' : 'Último mensaje'}{arrival.sub ? ` · ${arrival.sub}` : ''}</div>
+                <div className="tv-eyebrow">{arrival.count > 1 ? `${arrival.count} mensajes seguidos` : fresh ? 'Mensaje nuevo' : 'Último mensaje'}{arrival.sub ? ` · ${arrival.sub}` : ''}</div>
                 <strong>{arrival.name}</strong>
                 <p>{arrival.text}</p>
               </div>
@@ -829,6 +874,7 @@ function SettingsDrawer({ current, onClose, onSaved }: { current: TvSettings; on
   const set = (patch: Partial<TvSettings>) => setDraft((value) => ({ ...value, ...patch }));
   // Un servidor aún sin actualizar no manda este ajuste.
   const images = draft.images ?? { autoShow: true, seconds: 5 };
+  const videos = draft.videos ?? { autoShow: true, maxSeconds: 30 };
   const toggleId = (key: 'instanceIds' | 'departmentIds', id: string) => set({ [key]: draft[key].includes(id) ? draft[key].filter((item) => item !== id) : [...draft[key], id] } as Partial<TvSettings>);
   const toggleView = (item: TvView) => set({ rotation: { ...draft.rotation, views: draft.rotation.views.includes(item) ? draft.rotation.views.filter((value) => value !== item) : ALL_VIEWS.filter((value) => value === item || draft.rotation.views.includes(value)) } });
   const number = (value: string, fallback: number) => (value.trim() === '' || Number.isNaN(Number(value)) ? fallback : Number(value));
@@ -885,6 +931,12 @@ function SettingsDrawer({ current, onClose, onSaved }: { current: TvSettings; on
             <label className="tv-check"><input type="checkbox" checked={images.autoShow} onChange={(event) => set({ images: { ...images, autoShow: event.target.checked } })} />Mostrar en grande cada foto que llega</label>
             <label>Segundos en pantalla<input type="number" min={2} max={30} value={images.seconds} onChange={(event) => set({ images: { ...images, seconds: number(event.target.value, 5) } })} /></label>
             <p className="tv-hint">Se cierra sola. Si llegan varias, se muestran una tras otra. No se muestran con «Ocultar el texto» activado.</p>
+          </fieldset>
+          <fieldset>
+            <legend>Videos de los clientes</legend>
+            <label className="tv-check"><input type="checkbox" checked={videos.autoShow} onChange={(event) => set({ videos: { ...videos, autoShow: event.target.checked } })} />Reproducir en grande cada video que llega</label>
+            <label>Duración máxima (segundos)<input type="number" min={5} max={180} value={videos.maxSeconds} onChange={(event) => set({ videos: { ...videos, maxSeconds: number(event.target.value, 30) } })} /></label>
+            <p className="tv-hint">Se cierra al terminar o al llegar a la duración máxima. Suena con el volumen de los avisos; en silencio si en ese momento se escucha un audio.</p>
           </fieldset>
 
           <fieldset>
