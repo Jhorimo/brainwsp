@@ -13,6 +13,7 @@ export type TvSettings = {
   departmentIds: string[];
   sound: { enabled: boolean; volume: number; tone: TvTone; onEvery: 'message' | 'chat' };
   audio: { autoplay: boolean; maxSeconds: number; quietFrom: string | null; quietTo: string | null };
+  images: { autoShow: boolean; seconds: number };
   privacy: { hideText: boolean; maskPhone: boolean };
   rotation: { enabled: boolean; seconds: number; views: TvView[] };
 };

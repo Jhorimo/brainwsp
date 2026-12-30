@@ -4,6 +4,7 @@ import { Prisma, UserRole } from '@prisma/client';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
 import type { Request, Response } from 'express';
+import { transcodeToMp3 } from '../media/audio-transcode';
 import { streamMessageMedia } from '../media/stream-media';
 import { StorageService } from '../storage/storage.service';
 import type { JwtUser } from '../common/types/jwt-user';
@@ -19,6 +20,7 @@ const WAITING_PER_COLUMN = 10;
 const ACTIVE_WAIT_HOURS = 12;
 const ATTENDING_MINUTES = 15;
 const ATTENDING_LIMIT = 12;
+const TV_AUDIO_MAX_BYTES = 20 * 1024 * 1024;
 const PREVIEW_MESSAGES = 6;
 
 // De dónde salió una respuesta. `panel` lleva usuario; `auto` es el asistente o una
@@ -49,6 +51,8 @@ type WaitingRow = {
 @UseGuards(TvAccessGuard)
 @Controller('dashboard/tv')
 export class TvController {
+  private readonly mp3Cache = new Map<string, { data: Buffer; at: number }>();
+
   constructor(private readonly prisma: PrismaService, private readonly storage: StorageService) {}
 
   private async settingsOf(companyId: string) {
@@ -191,10 +195,56 @@ export class TvController {
 
   // Audio de un cliente para que suene en el televisor. Solo audios: es lo único que el
   // tablero reproduce, y un televisor no tiene por qué poder bajar otros archivos.
+  // Se entrega en MP3: el navegador de un LG no reproduce el Ogg/Opus de las notas de voz.
   @Get('media/:messageId')
   @AllowTvDevice()
   async media(@CurrentUser() user: JwtUser, @Param('messageId') messageId: string, @Req() req: Request, @Res() res: Response) {
-    await streamMessageMedia(this.prisma, this.storage, { id: messageId, companyId: user.companyId, type: 'AUDIO', direction: 'INBOUND' }, req, res);
+    const key = `${user.companyId}:${messageId}`;
+    let mp3 = this.mp3Cache.get(key)?.data;
+    if (!mp3) {
+      const message = await this.prisma.message.findFirst({
+        where: { id: messageId, companyId: user.companyId, type: 'AUDIO', direction: 'INBOUND' },
+        select: { mediaUrl: true },
+      });
+      if (!message?.mediaUrl) throw new NotFoundException('Archivo no encontrado');
+      const objectName = message.mediaUrl.split('/').pop() as string;
+      const stat = await this.storage.statObject(objectName);
+      if (stat.size > TV_AUDIO_MAX_BYTES) throw new BadRequestException('El audio es demasiado grande para el tablero.');
+      const chunks: Buffer[] = [];
+      for await (const chunk of await this.storage.getObjectStream(objectName)) chunks.push(chunk as Buffer);
+      mp3 = await transcodeToMp3(Buffer.concat(chunks));
+      // El reproductor pide el archivo por partes: se guarda un momento para no convertirlo en cada pedido.
+      const now = Date.now();
+      for (const [k, v] of this.mp3Cache) if (v.at < now - 5 * 60_000) this.mp3Cache.delete(k);
+      while (this.mp3Cache.size >= 20) this.mp3Cache.delete(this.mp3Cache.keys().next().value as string);
+      this.mp3Cache.set(key, { data: mp3, at: now });
+    }
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    const match = req.headers.range?.match(/^bytes=(\d*)-(\d*)$/);
+    if (match && (match[1] || match[2])) {
+      const size = mp3.length;
+      const suffix = match[1] === '';
+      const start = suffix ? Math.max(size - Number(match[2]), 0) : Number(match[1]);
+      const end = suffix || !match[2] ? size - 1 : Math.min(Number(match[2]), size - 1);
+      if (start > end || start >= size) { res.status(416).setHeader('Content-Range', `bytes */${size}`); res.end(); return; }
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      res.end(mp3.subarray(start, end + 1));
+      return;
+    }
+    res.setHeader('Content-Length', String(mp3.length));
+    res.end(mp3);
+  }
+
+  // Foto de un cliente, para mostrarla en grande al llegar. Como con los audios: solo lo que
+  // el tablero enseña (imágenes entrantes), nada de documentos ni videos.
+  @Get('image/:messageId')
+  @AllowTvDevice()
+  async image(@CurrentUser() user: JwtUser, @Param('messageId') messageId: string, @Req() req: Request, @Res() res: Response) {
+    await streamMessageMedia(this.prisma, this.storage, { id: messageId, companyId: user.companyId, type: 'IMAGE', direction: 'INBOUND' }, req, res);
   }
 
   // `from` = medianoche local de quien mira (igual que el resto del dashboard): "hoy" es el

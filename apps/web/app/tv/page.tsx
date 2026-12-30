@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { io } from 'socket.io-client';
 import { AlertTriangle, Maximize, Mic, PhoneIncoming, PhoneMissed, PhoneOff, Settings, Volume2, VolumeX, X } from 'lucide-react';
 import { apiFetch, getStoredUser, getToken, mediaUrl, pinSessionToWindow, SOCKET_URL } from '@/lib/api';
-import { clearTvDevice, pollTvDevice, requestTvCode, TvDeviceGone, tvDeviceFetch, tvDeviceToken, tvMediaUrl } from '@/lib/tv-device';
+import { clearTvDevice, pollTvDevice, requestTvCode, TvDeviceGone, tvDeviceFetch, tvDeviceToken, tvImageUrl, tvMediaUrl } from '@/lib/tv-device';
 import {
   bucketOf, clockLabel, displayName, hourlyLocal, initials, inQuietHours, maskPhone, previewText, toneFor, waitLabel,
   TV_TONE_LABELS, TV_VIEW_LABELS, type Bucket, type TvBoard, type TvSettings, type TvTone, type TvView, type TvWaiting, type TvChatPreview, durationLabel, agentRows, featuredMedia } from '@/lib/tv';
@@ -30,6 +30,8 @@ const ALL_VIEWS: TvView[] = ['espera', 'agentes', 'llamadas', 'resumen'];
 type Arrival = { key: string; convId: string; name: string; sub: string; avatarUrl: string | null; type: string; text: string; at: number };
 type AudioState = { name: string; line: string; current: number; duration: number; queued: number };
 type QueuedAudio = { id: string; name: string; line: string };
+type TvPhoto = { id: string; name: string; sub: string; avatarUrl: string | null; caption: string };
+
 type RealtimeEvent = {
   message: { id: string; direction: string; type: string; body?: string | null; caption?: string | null; fileName?: string | null; mediaUrl?: string | null };
   conversation: {
@@ -127,6 +129,9 @@ export default function TvPage() {
   const [audioNote, setAudioNote] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [canConfigure, setCanConfigure] = useState(false);
+  const [photo, setPhoto] = useState<(TvPhoto & { seconds: number; closing: boolean }) | null>(null);
+  const photoQueueRef = useRef<TvPhoto[]>([]);
+  const photoTimerRef = useRef<number | null>(null);
   const [mode, setMode] = useState<Mode | null>(null);
   const modeRef = useRef<Mode | null>(null);
   modeRef.current = mode;
@@ -246,9 +251,33 @@ export default function TvPage() {
       setAudio({ name: next.name, line: next.line, current: 0, duration: 0, queued: audioQueueRef.current.length });
       // Deja terminar el tono de aviso antes de que empiece la voz.
       window.setTimeout(() => { if (!finished) el.play().catch(() => done('El navegador bloqueó el audio. Pulsa «Activar sonido».')); }, 900);
+      // Si a los 15 s no avanzó (formato que este navegador no reproduce, o red caída), se
+      // salta: un audio trabado no debe dejar en cola a los que vienen detrás.
+      window.setTimeout(() => { if (!finished && el.currentTime === 0) done(`No se pudo reproducir el audio de ${next.name}.`); }, 15_000);
     };
     start();
   }, []);
+
+  // Las fotos que llegan se muestran solas en grande unos segundos, de a una: en un televisor
+  // nadie va a pasar el cursor para abrirlas.
+  const pumpPhoto = useCallback(() => {
+    if (photoTimerRef.current) return;
+    const next = photoQueueRef.current.shift();
+    if (!next) return;
+    const seconds = settingsRef.current?.images?.seconds ?? 5;
+    setPhoto({ ...next, seconds, closing: false });
+    rotationPausedUntilRef.current = Math.max(rotationPausedUntilRef.current, Date.now() + seconds * 1000 + 2000);
+    photoTimerRef.current = window.setTimeout(() => {
+      setPhoto((current) => (current ? { ...current, closing: true } : current));
+      photoTimerRef.current = window.setTimeout(() => { photoTimerRef.current = null; setPhoto(null); pumpPhoto(); }, PREVIEW_CLOSE_MS);
+    }, seconds * 1000);
+  }, []);
+  const skipPhoto = useCallback(() => {
+    if (photoTimerRef.current) window.clearTimeout(photoTimerRef.current);
+    photoTimerRef.current = null;
+    setPhoto(null);
+    pumpPhoto();
+  }, [pumpPhoto]);
 
   const handleMessage = useCallback((event: RealtimeEvent) => {
     scheduleRefresh();
@@ -271,13 +300,17 @@ export default function TvPage() {
       sub: [phone && phone !== name ? phone : '', line].filter(Boolean).join(' · '),
       text: previewText(message.type, message.body || message.caption || message.fileName, current.privacy.hideText),
     });
+    if (message.type === 'IMAGE' && message.mediaUrl && current.images?.autoShow !== false && !current.privacy.hideText) {
+      if (photoQueueRef.current.length < 8) photoQueueRef.current.push({ id: message.id, name, sub: line, avatarUrl: contact?.avatarUrl ?? null, caption: message.caption || '' });
+      pumpPhoto();
+    }
     if (!soundOnRef.current) return;
     if (current.sound.enabled && (current.sound.onEvery === 'message' || !alreadyWaiting)) playTvTone(current.sound.tone, current.sound.volume);
     if (message.type === 'AUDIO' && message.mediaUrl && current.audio.autoplay && !inQuietHours(new Date(), current.audio.quietFrom, current.audio.quietTo)) {
       audioQueueRef.current.push({ id: message.id, name, line });
       pumpAudio();
     }
-  }, [pumpAudio, scheduleRefresh]);
+  }, [pumpAudio, pumpPhoto, scheduleRefresh]);
 
   // Sin sesión de usuario no se manda al login: un televisor no tiene teclado cómodo, así que
   // muestra un código para que lo conecten desde el panel.
@@ -592,6 +625,19 @@ export default function TvPage() {
         </section>
 
         {preview && <ChatPreview data={preview.data} closing={preview.closing} maskPhone={settings.privacy.maskPhone} />}
+        {photo && (
+          <div className={`tv-preview-veil tv-photo-veil${photo.closing ? ' tv-preview-out' : ''}`}>
+            <div className="tv-preview tv-photo">
+              <header>
+                <Avatar name={photo.name} src={photo.avatarUrl} size={72} />
+                <div><strong>{photo.name}</strong><span>Envió una foto{photo.sub ? ` · ${photo.sub}` : ''}</span></div>
+              </header>
+              <div className="tv-photo-frame"><img src={mode === 'device' ? tvImageUrl(photo.id) : mediaUrl(photo.id)} alt="" onError={skipPhoto} /></div>
+              {photo.caption && <p className="tv-photo-caption">{photo.caption}</p>}
+              <div className="tv-photo-timer" aria-hidden="true"><div style={{ animationDuration: `${photo.seconds}s` }} /></div>
+            </div>
+          </div>
+        )}
         {startVisible && (
           <div className="tv-start" role="dialog" aria-modal="true" aria-label="Activar sonido y pantalla completa">
             <div className="tv-start-card">
@@ -781,6 +827,8 @@ function SettingsDrawer({ current, onClose, onSaved }: { current: TvSettings; on
   }, []);
 
   const set = (patch: Partial<TvSettings>) => setDraft((value) => ({ ...value, ...patch }));
+  // Un servidor aún sin actualizar no manda este ajuste.
+  const images = draft.images ?? { autoShow: true, seconds: 5 };
   const toggleId = (key: 'instanceIds' | 'departmentIds', id: string) => set({ [key]: draft[key].includes(id) ? draft[key].filter((item) => item !== id) : [...draft[key], id] } as Partial<TvSettings>);
   const toggleView = (item: TvView) => set({ rotation: { ...draft.rotation, views: draft.rotation.views.includes(item) ? draft.rotation.views.filter((value) => value !== item) : ALL_VIEWS.filter((value) => value === item || draft.rotation.views.includes(value)) } });
   const number = (value: string, fallback: number) => (value.trim() === '' || Number.isNaN(Number(value)) ? fallback : Number(value));
@@ -831,6 +879,12 @@ function SettingsDrawer({ current, onClose, onSaved }: { current: TvSettings; on
               <label>hasta<input type="time" value={draft.audio.quietTo || ''} onChange={(event) => set({ audio: { ...draft.audio, quietTo: event.target.value || null } })} /></label>
             </div>
             <p className="tv-hint">En el horario de silencio los audios no suenan; el tono de aviso sí. Deja las dos horas vacías para no usarlo.</p>
+          </fieldset>
+          <fieldset>
+            <legend>Fotos de los clientes</legend>
+            <label className="tv-check"><input type="checkbox" checked={images.autoShow} onChange={(event) => set({ images: { ...images, autoShow: event.target.checked } })} />Mostrar en grande cada foto que llega</label>
+            <label>Segundos en pantalla<input type="number" min={2} max={30} value={images.seconds} onChange={(event) => set({ images: { ...images, seconds: number(event.target.value, 5) } })} /></label>
+            <p className="tv-hint">Se cierra sola. Si llegan varias, se muestran una tras otra. No se muestran con «Ocultar el texto» activado.</p>
           </fieldset>
 
           <fieldset>

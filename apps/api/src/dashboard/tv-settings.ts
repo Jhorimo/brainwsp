@@ -17,6 +17,7 @@ export interface TvSettings {
   departmentIds: string[];
   sound: { enabled: boolean; volume: number; tone: TvTone; onEvery: 'message' | 'chat' };
   audio: { autoplay: boolean; maxSeconds: number; quietFrom: string | null; quietTo: string | null };
+  images: { autoShow: boolean; seconds: number };
   privacy: { hideText: boolean; maskPhone: boolean };
   rotation: { enabled: boolean; seconds: number; views: TvView[] };
 }
@@ -32,6 +33,7 @@ export const DEFAULT_TV_SETTINGS: TvSettings = {
   departmentIds: [],
   sound: { enabled: true, volume: 0.7, tone: 'campana', onEvery: 'message' },
   audio: { autoplay: true, maxSeconds: 60, quietFrom: null, quietTo: null },
+  images: { autoShow: true, seconds: 5 },
   privacy: { hideText: false, maskPhone: true },
   rotation: { enabled: true, seconds: 25, views: [...TV_VIEWS] },
 };
@@ -51,6 +53,7 @@ export function normalizeTvSettings(input: unknown): TvSettings {
   const raw = obj(input);
   const sound = obj(raw.sound);
   const audio = obj(raw.audio);
+  const images = obj(raw.images);
   const privacy = obj(raw.privacy);
   const rotation = obj(raw.rotation);
   const warnMinutes = Math.round(num(raw.warnMinutes, d.warnMinutes, 1, 720));
@@ -80,6 +83,7 @@ export function normalizeTvSettings(input: unknown): TvSettings {
       quietFrom: quietFrom && quietTo ? quietFrom : null,
       quietTo: quietFrom && quietTo ? quietTo : null,
     },
+    images: { autoShow: bool(images.autoShow, d.images.autoShow), seconds: Math.round(num(images.seconds, d.images.seconds, 2, 30)) },
     privacy: { hideText: bool(privacy.hideText, d.privacy.hideText), maskPhone: bool(privacy.maskPhone, d.privacy.maskPhone) },
     rotation: {
       enabled: bool(rotation.enabled, d.rotation.enabled),

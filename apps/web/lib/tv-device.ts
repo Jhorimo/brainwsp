@@ -60,6 +60,10 @@ export async function tvDeviceFetch<T>(path: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+export function tvImageUrl(messageId: string) {
+  return `${API_URL}/dashboard/tv/image/${messageId}?token=${encodeURIComponent(tvDeviceToken() ?? '')}`;
+}
+
 export function tvMediaUrl(messageId: string) {
   return `${API_URL}/dashboard/tv/media/${messageId}?token=${encodeURIComponent(tvDeviceToken() ?? '')}`;
 }

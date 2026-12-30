@@ -29,3 +29,27 @@ export async function transcodeToOggOpus(buffer: Buffer): Promise<Buffer> {
     proc.stdin.end();
   });
 }
+
+// El navegador de algunos televisores (LG webOS) no reproduce Ogg/Opus, el formato de las
+// notas de voz de WhatsApp: el audio se queda en 0:00. MP3 suena en todos.
+export async function transcodeToMp3(buffer: Buffer): Promise<Buffer> {
+  if (!ffmpegPath) throw new Error('ffmpeg binary not available');
+
+  return new Promise((resolve, reject) => {
+    const proc = spawn(ffmpegPath, ['-i', 'pipe:0', '-vn', '-ac', '1', '-ar', '44100', '-c:a', 'libmp3lame', '-b:a', '64k', '-f', 'mp3', 'pipe:1']);
+    const chunks: Buffer[] = [];
+    let stderr = '';
+
+    proc.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    proc.stderr.on('data', (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-2000); });
+    proc.on('error', reject);
+    proc.on('close', (code) => {
+      if (code === 0) resolve(Buffer.concat(chunks));
+      else reject(new Error(`ffmpeg exited with code ${code}: ${stderr.slice(-500)}`));
+    });
+
+    proc.stdin.on('error', () => {});
+    proc.stdin.write(buffer);
+    proc.stdin.end();
+  });
+}
