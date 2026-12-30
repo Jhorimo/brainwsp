@@ -172,6 +172,9 @@ else
     if ! grep -q "^CREDENTIAL_ENCRYPTION_KEY=" .env; then
         echo "Agregando CREDENTIAL_ENCRYPTION_KEY (variable nueva) a .env existente"
         echo "CREDENTIAL_ENCRYPTION_KEY=$(gen_secret 32)" >> .env
+        # Lo ya guardado se cifró con el valor por defecto: hace falta para leerlo hasta volver a
+        # cifrarlo (ver "Cambiar CREDENTIAL_ENCRYPTION_KEY" en docs/SECURITY.md).
+        echo "CREDENTIAL_ENCRYPTION_KEY_PREVIOUS=local-dev-encryption-key-change-me" >> .env
     fi
     if ! grep -q "^EXTRA_WEB_ORIGINS=" .env; then
         echo "Agregando EXTRA_WEB_ORIGINS (variable nueva) a .env existente"
