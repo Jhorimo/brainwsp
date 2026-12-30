@@ -13,6 +13,7 @@ import {
   CalendarDays,
   Check,
   ChevronDown,
+  ClipboardList,
   Copy,
   CreditCard,
   Eye,
@@ -75,6 +76,7 @@ const navigation = [
   // es la página que un agente abre todo el día — el chat en vivo, el corazón del producto —
   // no algo de uso ocasional como el resto de items de esta lista.
   { href: '/conversations', label: 'Conversaciones', icon: MessageSquareText, module: 'conversations' },
+  { href: '/forms', label: 'Formularios', icon: ClipboardList, module: 'forms' },
   { href: '/instances', label: 'WhatsApp', icon: Wifi, module: 'instances' },
   { href: '/automations', label: 'Automatizaciones', icon: Zap, module: 'automations-flows' },
   { href: '/automations/templates', label: 'Galería de Plantillas', icon: LayoutTemplate, module: 'automations-templates' },
@@ -142,6 +144,9 @@ export function AppShell({ title, subtitle, children, actions }: { title: string
   // propio. Arranca en ALL_MODULE_KEYS (ver todo) hasta que /auth/me resuelve.
   const [effectiveModules, setEffectiveModules] = useState<string[]>(ALL_MODULE_KEYS);
   const [collapsed, setCollapsed] = useState(false);
+  // «Formularios» depende del acceso que da el CRM a cada persona, no del plan ni del rol.
+  // null = todavía no se sabe.
+  const [hasForms, setHasForms] = useState<boolean | null>(null);
   const [impersonating, setImpersonating] = useState(false);
   // Below 640px the sidebar becomes a hidden off-canvas drawer instead of an icon rail
   // (see the ≤640px block in globals.css) — this tracks whether it's pulled open. The
@@ -384,11 +389,25 @@ export function AppShell({ title, subtitle, children, actions }: { title: string
       .catch(() => setEffectiveModules(ALL_MODULE_KEYS));
   }, []);
 
+  // Se pregunta aparte de /auth/me para que un CRM lento no demore el resto del menú. Si no
+  // contesta (null) o falla, el menú se queda como estaba la última vez.
+  useEffect(() => {
+    const key = `brainwsp_forms_${getStoredUser<{ sub?: string }>().sub || ''}`;
+    try { if (localStorage.getItem(key) === '1') setHasForms(true); } catch {}
+    apiFetch<{ hasForms: boolean | null }>('/forms/access')
+      .then((access) => {
+        if (access.hasForms === null) return;
+        setHasForms(access.hasForms);
+        try { if (access.hasForms) localStorage.setItem(key, '1'); else localStorage.removeItem(key); } catch {}
+      })
+      .catch(() => undefined);
+  }, []);
+
   // Un módulo que el plan no incluye se oculta del menú directamente — mostrarlo atenuado con
   // candado (probado antes) se veía saturado en cuanto había 3-4 módulos bloqueados a la vez.
   // El costo es que el cliente ya no descubre esos módulos desde el sidebar; sigue pudiendo
   // verlos y subir de plan desde "Mi Plan" (ver la sección "Módulos" del perfil).
-  const isLocked = (moduleKey: string) => !effectiveModules.includes(moduleKey);
+  const isLocked = (moduleKey: string) => moduleKey === 'forms' ? !hasForms : !effectiveModules.includes(moduleKey);
   const lockedHref = (moduleKey: string) => `/my-plan?locked=${moduleKey}`;
   const visibleNavigation = navigation.filter((item) => !isLocked(item.module));
   const visibleCrmNavigation = crmNavigation.filter((item) => !isLocked(item.module));
@@ -398,10 +417,11 @@ export function AppShell({ title, subtitle, children, actions }: { title: string
   // una página que el backend igual le va a rechazar.
   useEffect(() => {
     const current = [...navigation, ...crmNavigation].find((item) => pathname === item.href || pathname.startsWith(`${item.href}/`));
+    if (current?.module === 'forms') { if (hasForms === false) router.replace('/dashboard'); return; }
     if (current && isLocked(current.module)) {
       router.replace(lockedHref(current.module));
     }
-  }, [effectiveModules, pathname, router]);
+  }, [effectiveModules, hasForms, pathname, router]);
 
   const isAccountManager = identity.role === 'OWNER' || identity.role === 'ADMIN';
   const profileSections = PROFILE_SECTIONS.filter((section) => isAccountManager || !section.managerOnly);
