@@ -198,3 +198,23 @@
 @keyframes tv-preview-in { from { opacity: 0; transform: translateY(18px) scale(.96); } }
 @keyframes tv-preview-out { to { opacity: 0; transform: translateY(10px) scale(.97); } }
 @media (prefers-reduced-motion: reduce) { .tv-preview-veil, .tv-preview { animation: none !important; } }
+
+/* Televisor sin conectar: código de acceso en grande. */
+.tv-connect { align-items: center; justify-content: center; gap: 26px; text-align: center; background: linear-gradient(160deg, #1b2f7a, #0b1430); color: #fff; }
+.tv-connect-brand { display: flex; align-items: center; gap: 18px; font-size: 30px; font-weight: 700; opacity: .92; }
+.tv-connect h1 { font-size: 64px; font-weight: 800; margin: 0; }
+.tv-connect-code { display: flex; gap: 16px; }
+.tv-connect-code span { width: 132px; height: 176px; display: flex; align-items: center; justify-content: center; background: #fff; color: #172033; border-radius: 22px; font-size: 124px; font-weight: 800; font-variant-numeric: tabular-nums; box-shadow: 0 18px 40px rgba(0,0,0,.3); }
+.tv-connect-code .tv-connect-gap { margin-left: 34px; }
+.tv-connect-timer { width: 930px; height: 10px; border-radius: 6px; background: rgba(255,255,255,.18); overflow: hidden; }
+.tv-connect-timer div { height: 100%; background: #e4007c; transition: width 1s linear; }
+.tv-connect ol { margin: 10px 0 0; padding: 0; list-style: none; counter-reset: paso; display: flex; flex-direction: column; gap: 14px; text-align: left; font-size: 30px; }
+.tv-connect li { counter-increment: paso; display: flex; align-items: center; gap: 18px; }
+.tv-connect li::before { content: counter(paso); flex: none; width: 48px; height: 48px; border-radius: 50%; background: rgba(255,255,255,.16); display: flex; align-items: center; justify-content: center; font-weight: 800; }
+.tv-connect-note { font-size: 22px; opacity: .75; margin: 6px 0 0; }
+.tv-connect-login { font-size: 20px; color: #a9c4ff; }
+.tv-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.tv-hint-ok { color: #14805b; font-weight: 600; } .tv-hint-bad { color: #a82a32; font-weight: 600; }
+.tv-device { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid #e7ebf2; border-radius: 10px; }
+.tv-device strong { display: block; font-size: 15px; } .tv-device span { font-size: 13px; color: #5a6781; }
+.tv-button-ghost { background: #fff; color: #a82a32; border: 1px solid #f0c9cc; padding: 8px 14px; font-size: 14px; }

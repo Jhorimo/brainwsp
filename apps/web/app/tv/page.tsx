@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { io } from 'socket.io-client';
 import { AlertTriangle, Maximize, Mic, PhoneIncoming, PhoneMissed, PhoneOff, Settings, Volume2, VolumeX, X } from 'lucide-react';
-import { apiFetch, getStoredUser, getToken, mediaUrl, SOCKET_URL } from '@/lib/api';
+import { apiFetch, getStoredUser, getToken, mediaUrl, pinSessionToWindow, SOCKET_URL } from '@/lib/api';
+import { clearTvDevice, pollTvDevice, requestTvCode, TvDeviceGone, tvDeviceFetch, tvDeviceToken, tvMediaUrl } from '@/lib/tv-device';
 import {
   bucketOf, clockLabel, displayName, hourlyLocal, initials, inQuietHours, maskPhone, previewText, toneFor, waitLabel,
   TV_TONE_LABELS, TV_VIEW_LABELS, type Bucket, type TvBoard, type TvSettings, type TvTone, type TvView, type TvWaiting, type TvChatPreview, durationLabel, agentRows, featuredMedia } from '@/lib/tv';
@@ -18,6 +19,10 @@ import './tv.css';
 const STAGE_W = 1920;
 const STAGE_H = 1080;
 const REFRESH_MS = 30_000;
+const FEED_MS = 4000;
+// Cómo entró esta pantalla: con un usuario del panel, como televisor conectado con código,
+// o todavía sin nada (muestra el código para conectarlo).
+type Mode = 'user' | 'device' | 'pair';
 const ARRIVAL_FRESH_MS = 12_000;
 const ROTATION_PAUSE_MS = 90_000;
 const ALL_VIEWS: TvView[] = ['espera', 'agentes', 'llamadas', 'resumen'];
@@ -122,6 +127,9 @@ export default function TvPage() {
   const [audioNote, setAudioNote] = useState('');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [canConfigure, setCanConfigure] = useState(false);
+  const [mode, setMode] = useState<Mode | null>(null);
+  const modeRef = useRef<Mode | null>(null);
+  modeRef.current = mode;
 
   const settingsRef = useRef<TvSettings | null>(null);
   const soundOnRef = useRef(false);
@@ -139,7 +147,7 @@ export default function TvPage() {
   const previewCacheRef = useRef(new Map<string, { at: number; data: TvChatPreview }>());
   const hoverChat = (id: string) => ({
     onMouseEnter: () => {
-      if (settingsRef.current?.privacy.hideText) return;
+      if (modeRef.current !== 'user' || settingsRef.current?.privacy.hideText) return;
       rotationPausedUntilRef.current = Date.now() + ROTATION_PAUSE_MS;
       if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current);
       previewTimerRef.current = window.setTimeout(() => {
@@ -160,7 +168,7 @@ export default function TvPage() {
       setPreview((current) => (current ? { ...current, closing: true } : current));
       previewTimerRef.current = window.setTimeout(() => setPreview(null), PREVIEW_CLOSE_MS);
     },
-    onClick: () => { window.open(`/conversations?id=${id}`, '_blank', 'noopener'); },
+    onClick: () => { if (modeRef.current === 'user') window.open(`/conversations?id=${id}`, '_blank', 'noopener'); },
   });
   useEffect(() => () => { if (previewTimerRef.current) window.clearTimeout(previewTimerRef.current); }, []);
 
@@ -171,13 +179,19 @@ export default function TvPage() {
   const load = useCallback(async () => {
     const midnight = new Date();
     midnight.setHours(0, 0, 0, 0);
+    const path = `/dashboard/tv?from=${encodeURIComponent(midnight.toISOString())}`;
+    const asDevice = modeRef.current === 'device';
+    // En cada carga: si la copia de esta ventana venció, toma la sesión vigente del panel.
+    if (!asDevice) pinSessionToWindow();
     try {
-      const data = await apiFetch<TvBoard>(`/dashboard/tv?from=${encodeURIComponent(midnight.toISOString())}`);
+      const data = asDevice ? await tvDeviceFetch<TvBoard>(path) : await apiFetch<TvBoard>(path);
       waitingIdsRef.current = new Set(data.waiting.map((item) => item.id));
       setBoard(data);
       setError('');
     } catch (err) {
-      if (!getToken()) { router.replace('/login'); return; }
+      // Televisor desconectado desde el panel (o vencido): vuelve a mostrar un código.
+      if (asDevice && err instanceof TvDeviceGone) { clearTvDevice(); setBoard(null); setMode('pair'); return; }
+      if (!asDevice && !getToken()) { router.replace('/login'); return; }
       setError(err instanceof Error ? err.message : 'No se pudo cargar el tablero');
     }
   }, [router]);
@@ -197,7 +211,7 @@ export default function TvPage() {
     const maxSeconds = current?.audio.maxSeconds ?? 60;
     let tries = 0;
     const start = () => {
-      const el = new Audio(mediaUrl(next.id));
+      const el = new Audio(modeRef.current === 'device' ? tvMediaUrl(next.id) : mediaUrl(next.id));
       let finished = false;
       audioElRef.current = el;
       el.preload = 'auto';
@@ -265,28 +279,59 @@ export default function TvPage() {
     }
   }, [pumpAudio, scheduleRefresh]);
 
+  // Sin sesión de usuario no se manda al login: un televisor no tiene teclado cómodo, así que
+  // muestra un código para que lo conecten desde el panel.
   useEffect(() => {
-    if (!getToken()) { router.replace('/login'); return; }
-    const role = getStoredUser<{ role?: string }>().role;
+    pinSessionToWindow();
+    setMode(getToken() ? 'user' : tvDeviceToken() ? 'device' : 'pair');
+  }, []);
+
+  useEffect(() => {
+    if (mode !== 'user' && mode !== 'device') return;
+    const role = mode === 'user' ? getStoredUser<{ role?: string }>().role : undefined;
     setCanConfigure(role === 'OWNER' || role === 'ADMIN');
     void load();
     const poll = window.setInterval(() => void load(), REFRESH_MS);
     const tick = window.setInterval(() => setNow(Date.now()), 5000);
-    const socket = io(SOCKET_URL, { auth: { token: getToken() } });
-    socket.on('message.created', handleMessage);
-    socket.on('message.updated', scheduleRefresh);
-    socket.on('conversation.updated', scheduleRefresh);
-    socket.on('instance.updated', scheduleRefresh);
-    socket.on('connect', () => void load());
+    let stopLive = () => {};
+    if (mode === 'user') {
+      const socket = io(SOCKET_URL, { auth: { token: getToken() } });
+      socket.on('message.created', handleMessage);
+      socket.on('message.updated', scheduleRefresh);
+      socket.on('conversation.updated', scheduleRefresh);
+      socket.on('instance.updated', scheduleRefresh);
+      socket.on('connect', () => void load());
+      stopLive = () => socket.disconnect();
+    } else {
+      // El televisor no abre el canal en vivo del panel: pregunta qué entró desde la última vez.
+      let cursor = '';
+      let busy = false;
+      const feed = window.setInterval(async () => {
+        if (busy) return;
+        busy = true;
+        try {
+          const first = cursor === '';
+          const data = await tvDeviceFetch<{ now: string; events: RealtimeEvent[] }>(`/dashboard/tv/feed${first ? '' : `?after=${encodeURIComponent(cursor)}`}`);
+          cursor = data.now;
+          // La primera respuesta solo fija el punto de partida: no se anuncia lo que ya estaba.
+          if (!first) data.events.forEach(handleMessage);
+        } catch (err) {
+          if (err instanceof TvDeviceGone) void load();
+        } finally {
+          busy = false;
+        }
+      }, FEED_MS);
+      stopLive = () => window.clearInterval(feed);
+    }
     return () => {
       window.clearInterval(poll);
       window.clearInterval(tick);
-      socket.disconnect();
+      stopLive();
       audioElRef.current?.pause();
       audioElRef.current = null;
       audioQueueRef.current = [];
     };
-  }, [handleMessage, load, router, scheduleRefresh]);
+  }, [mode, handleMessage, load, router, scheduleRefresh]);
 
   useEffect(() => {
     const fit = () => setScale(Math.min(window.innerWidth / STAGE_W, window.innerHeight / STAGE_H));
@@ -349,6 +394,8 @@ export default function TvPage() {
 
   const clock = new Date(now).toLocaleTimeString('es-PE', { hour: '2-digit', minute: '2-digit', hour12: false });
   const stageStyle = { transform: `translate(-50%, -50%) scale(${scale})` };
+
+  if (mode === 'pair') return <Pairing stageStyle={stageStyle} onApproved={() => setMode('device')} />;
 
   if (!board || !settings) {
     return (
@@ -566,6 +613,133 @@ export default function TvPage() {
   );
 }
 
+// Pantalla que ve un televisor sin conectar: un código de 6 dígitos que cambia cada 2 minutos.
+function Pairing({ stageStyle, onApproved }: { stageStyle: React.CSSProperties; onApproved: () => void }) {
+  const [code, setCode] = useState('');
+  const [left, setLeft] = useState(1);
+  const [problem, setProblem] = useState('');
+
+  useEffect(() => {
+    let alive = true;
+    let deadline = 0;
+    let total = 1;
+    let busy = false;
+    let ticks = 0;
+    const ask = async () => {
+      try {
+        const data = await requestTvCode();
+        if (!alive) return;
+        total = data.expiresInSeconds * 1000;
+        deadline = Date.now() + total;
+        setCode(data.code);
+        setProblem('');
+      } catch {
+        if (!alive) return;
+        deadline = Date.now() + 6000;
+        setProblem('Sin conexión con el servidor. Reintentando…');
+      }
+    };
+    const step = async () => {
+      if (busy) return;
+      busy = true;
+      ticks += 1;
+      try {
+        if (Date.now() >= deadline) await ask();
+        else if (ticks % 3 === 0) {
+          const status = await pollTvDevice().catch(() => null);
+          if (!alive) return;
+          if (status === 'approved') { onApproved(); return; }
+          if (status === 'revoked') { clearTvDevice(); await ask(); }
+        }
+      } finally {
+        busy = false;
+        if (alive) setLeft(Math.max(0, Math.min(1, (deadline - Date.now()) / total)));
+      }
+    };
+    void step();
+    const timer = window.setInterval(() => void step(), 1000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, [onApproved]);
+
+  return (
+    <div className="tv-root" data-theme="light">
+      <div className="tv-stage tv-connect" style={stageStyle}>
+        <div className="tv-connect-brand"><svg aria-hidden="true" width="64" height="64" viewBox="0 0 40 40"><rect width="40" height="40" rx="12" fill="#3c86ff" /><path d="M11 13h18a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3H19l-6 5v-5h-2a3 3 0 0 1-3-3v-8a3 3 0 0 1 3-3z" fill="#fff" /></svg>Tablero BrainWSP</div>
+        <h1>Conecta este televisor</h1>
+        <div className="tv-connect-code" aria-label={`Código ${code.split('').join(' ')}`}>
+          {(code || '······').split('').map((digit, index) => <span key={index} className={index === 3 ? 'tv-connect-gap' : ''}>{digit}</span>)}
+        </div>
+        <div className="tv-connect-timer" aria-hidden="true"><div style={{ width: `${left * 100}%` }} /></div>
+        <ol>
+          <li><span>En tu computadora, abre el panel y pulsa el icono del monitor.</span></li>
+          <li><span>En el tablero, entra a <b>Ajustes</b> (la rueda) y busca <b>Televisores</b>.</span></li>
+          <li><span>Escribe este código y pulsa <b>Conectar</b>.</span></li>
+        </ol>
+        <p className="tv-connect-note">{problem || 'El código cambia solo cada 2 minutos. No hace falta escribir ninguna contraseña aquí.'}</p>
+        <a className="tv-connect-login" href="/login">Entrar con usuario y contraseña</a>
+      </div>
+    </div>
+  );
+}
+
+type TvDeviceRow = { id: string; name: string | null; approvedAt: string | null; expiresAt: string | null; lastSeenAt: string | null };
+
+// Televisores conectados con código: se aprueban y se desconectan desde aquí.
+function DevicesSection() {
+  const [devices, setDevices] = useState<TvDeviceRow[]>([]);
+  const [code, setCode] = useState('');
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    apiFetch<{ devices: TvDeviceRow[] }>('/dashboard/tv/devices').then((data) => setDevices(data.devices)).catch(() => {});
+  }, []);
+
+  const run = async (action: () => Promise<{ devices: TvDeviceRow[] }>, done: string) => {
+    setBusy(true);
+    setNote(null);
+    try {
+      setDevices((await action()).devices);
+      setNote({ ok: true, text: done });
+    } catch (err) {
+      setNote({ ok: false, text: err instanceof Error ? err.message : 'No se pudo completar' });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const connect = () => run(async () => {
+    const data = await apiFetch<{ devices: TvDeviceRow[] }>('/dashboard/tv/devices/approve', { method: 'POST', body: JSON.stringify({ code, name }) });
+    setCode('');
+    setName('');
+    return data;
+  }, 'Televisor conectado. En unos segundos mostrará el tablero.');
+  const seen = (value: string | null) => {
+    if (!value) return 'todavía no se conectó';
+    const minutes = Math.floor((Date.now() - new Date(value).getTime()) / 60_000);
+    return minutes < 3 ? 'encendido ahora' : `visto hace ${waitLabel(minutes * 60_000)}`;
+  };
+
+  return (
+    <fieldset>
+      <legend>Televisores</legend>
+      <p className="tv-hint">Abre <b>wsp.braintech.pe/tv</b> en el navegador del televisor y escribe aquí el código que aparece. El televisor solo podrá ver este tablero.</p>
+      <div className="tv-two">
+        <label>Código del televisor<input type="text" inputMode="numeric" autoComplete="off" maxLength={7} placeholder="000 000" value={code} onChange={(event) => setCode(event.target.value.replace(/[^\d ]/g, ''))} /></label>
+        <label>Nombre (opcional)<input type="text" maxLength={60} placeholder="TV de soporte" value={name} onChange={(event) => setName(event.target.value)} /></label>
+      </div>
+      <button type="button" className="tv-button" disabled={busy || code.replace(/\D/g, '').length !== 6} onClick={() => void connect()}>Conectar</button>
+      {note && <p className={note.ok ? 'tv-hint tv-hint-ok' : 'tv-hint tv-hint-bad'} role="status">{note.text}</p>}
+      {devices.map((device) => (
+        <div className="tv-device" key={device.id}>
+          <div><strong>{device.name || 'Televisor'}</strong><span>{seen(device.lastSeenAt)}{device.expiresAt ? ` · vence el ${new Date(device.expiresAt).toLocaleDateString('es-PE', { day: 'numeric', month: 'short' })}` : ''}</span></div>
+          <button type="button" className="tv-button tv-button-ghost" disabled={busy} onClick={() => void run(() => apiFetch<{ devices: TvDeviceRow[] }>(`/dashboard/tv/devices/${device.id}`, { method: 'DELETE' }), 'Televisor desconectado.')}>Desconectar</button>
+        </div>
+      ))}
+    </fieldset>
+  );
+}
+
 function SettingsDrawer({ current, onClose, onSaved }: { current: TvSettings; onClose: () => void; onSaved: () => void }) {
   const [draft, setDraft] = useState<TvSettings>(current);
   const [options, setOptions] = useState<{ instances: Array<{ id: string; name: string }>; departments: Array<{ id: string; name: string }> }>({ instances: [], departments: [] });
@@ -600,6 +774,7 @@ function SettingsDrawer({ current, onClose, onSaved }: { current: TvSettings; on
       <aside className="tv-drawer" role="dialog" aria-label="Ajustes del tablero" onClick={(event) => event.stopPropagation()}>
         <div className="tv-drawer-head"><h2>Ajustes del tablero</h2><button type="button" className="tv-icon" aria-label="Cerrar" onClick={onClose}><X size={22} /></button></div>
         <div className="tv-drawer-body">
+          <DevicesSection />
           <fieldset>
             <legend>Apariencia</legend>
             <label>Título en pantalla<input type="text" maxLength={60} placeholder="Nombre de la empresa" value={draft.title} onChange={(event) => set({ title: event.target.value })} /></label>

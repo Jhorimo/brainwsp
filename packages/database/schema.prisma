@@ -154,6 +154,7 @@ model Company {
   updatedAt      DateTime           @updatedAt
   plan           Plan?              @relation(fields: [planId], references: [id], onDelete: SetNull)
   users          User[]
+  tvDevices      TvDevice[]
   apiCredentials ApiCredential[]
   instances      WhatsAppInstance[]
   departments    Department[]
@@ -1113,4 +1114,30 @@ model FlowExecution {
 
   @@index([companyId])
   @@index([conversationId, status])
+}
+
+// Televisor conectado al tablero (/tv) con un código de acceso, sin usuario ni contraseña.
+// El televisor pide un código (fila PENDING, sin empresa), un administrador lo aprueba desde
+// el panel y desde ahí el aparato puede ver el tablero de esa empresa y nada más.
+model TvDevice {
+  id            String    @id @default(uuid())
+  companyId     String?
+  name          String?
+  // Código de 6 dígitos que se ve en pantalla mientras está pendiente; null al aprobarse o vencer.
+  code          String?   @unique
+  codeExpiresAt DateTime?
+  // sha256 del secreto que guarda el televisor: con él consulta si ya lo aprobaron.
+  secretHash    String
+  // PENDING | ACTIVE | REVOKED
+  status        String    @default("PENDING")
+  approvedById  String?
+  approvedAt    DateTime?
+  expiresAt     DateTime?
+  lastSeenAt    DateTime?
+  userAgent     String?
+  createdAt     DateTime  @default(now())
+  company       Company?  @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId, status])
+  @@index([status, createdAt])
 }

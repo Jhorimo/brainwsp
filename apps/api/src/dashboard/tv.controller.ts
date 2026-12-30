@@ -1,12 +1,15 @@
-import { Body, Controller, Get, Put, Query, UseGuards, Param, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, NotFoundException, Param, Post, Put, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { Prisma, UserRole } from '@prisma/client';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
 import { Roles } from '../common/decorators/roles.decorator';
-import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
-import { RolesGuard } from '../common/guards/roles.guard';
+import type { Request, Response } from 'express';
+import { streamMessageMedia } from '../media/stream-media';
+import { StorageService } from '../storage/storage.service';
 import type { JwtUser } from '../common/types/jwt-user';
 import { PrismaService } from '../prisma/prisma.service';
+import { AllowTvDevice, TvAccessGuard } from './tv-access.guard';
+import { cleanCode, TV_DEVICE_TTL_DAYS, TV_MAX_DEVICES } from './tv-device';
 import { normalizeTvSettings, type TvSettings } from './tv-settings';
 
 // Cuánto hacia atrás se cuenta el "rezago" (chats sin contestar más viejos que la ventana de
@@ -43,11 +46,10 @@ type WaitingRow = {
 // la pantalla: el TV la repite cada pocos segundos.
 @ApiTags('Dashboard')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard, RolesGuard)
-@Roles(UserRole.OWNER, UserRole.ADMIN, UserRole.SUPERVISOR)
+@UseGuards(TvAccessGuard)
 @Controller('dashboard/tv')
 export class TvController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly prisma: PrismaService, private readonly storage: StorageService) {}
 
   private async settingsOf(companyId: string) {
     const company = await this.prisma.company.findUnique({ where: { id: companyId }, select: { name: true, tvSettings: true } });
@@ -113,9 +115,92 @@ export class TvController {
     };
   }
 
+  // Televisores conectados con código: quién está viendo el tablero sin usuario.
+  @Get('devices')
+  @Roles(UserRole.OWNER, UserRole.ADMIN)
+  async devices(@CurrentUser() user: JwtUser) {
+    const rows = await this.prisma.tvDevice.findMany({
+      where: { companyId: user.companyId, status: 'ACTIVE', expiresAt: { gt: new Date() } },
+      select: { id: true, name: true, approvedAt: true, expiresAt: true, lastSeenAt: true },
+      orderBy: { approvedAt: 'desc' },
+    });
+    return { devices: rows };
+  }
+
+  // Aprueba el código que muestra el televisor: desde aquí ese aparato ve el tablero de
+  // esta empresa. El código es de un solo uso y vence a los 2 minutos.
+  @Post('devices/approve')
+  @Roles(UserRole.OWNER, UserRole.ADMIN)
+  async approveDevice(@CurrentUser() user: JwtUser, @Body() body: unknown) {
+    const raw = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
+    const code = cleanCode(raw.code);
+    if (code.length !== 6) throw new BadRequestException('El código tiene 6 dígitos.');
+    const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 60) : '';
+    const now = new Date();
+    const active = await this.prisma.tvDevice.count({ where: { companyId: user.companyId, status: 'ACTIVE', expiresAt: { gt: now } } });
+    if (active >= TV_MAX_DEVICES) throw new ForbiddenException(`Ya hay ${TV_MAX_DEVICES} televisores conectados. Desconecta uno primero.`);
+    // updateMany con el estado en la condición: dos aprobaciones del mismo código no pueden ganar las dos.
+    const result = await this.prisma.tvDevice.updateMany({
+      where: { code, status: 'PENDING', codeExpiresAt: { gt: now } },
+      data: {
+        status: 'ACTIVE', companyId: user.companyId, name: name || 'Televisor', code: null, codeExpiresAt: null,
+        approvedById: user.sub, approvedAt: now, expiresAt: new Date(now.getTime() + TV_DEVICE_TTL_DAYS * 24 * 3600_000),
+      },
+    });
+    if (result.count === 0) throw new NotFoundException('Ese código no existe o ya venció. Mira el que aparece ahora en el televisor.');
+    return this.devices(user);
+  }
+
+  @Delete('devices/:id')
+  @Roles(UserRole.OWNER, UserRole.ADMIN)
+  async revokeDevice(@CurrentUser() user: JwtUser, @Param('id') id: string) {
+    await this.prisma.tvDevice.updateMany({ where: { id, companyId: user.companyId }, data: { status: 'REVOKED' } });
+    return this.devices(user);
+  }
+
+  // Lo que entró desde `after`, con la misma forma que el evento en vivo del panel. Un
+  // televisor conectado con código no abre el canal en vivo (ese canal trae todo lo de la
+  // empresa): pregunta aquí cada pocos segundos y con eso anima la llegada y hace sonar el aviso.
+  @Get('feed')
+  @AllowTvDevice()
+  async feed(@CurrentUser() user: JwtUser, @Query('after') after?: string) {
+    const now = new Date();
+    const parsed = after ? new Date(after) : null;
+    const floor = new Date(now.getTime() - 2 * 60_000);
+    const since = parsed && !Number.isNaN(parsed.getTime()) && parsed > floor && parsed <= now ? parsed : floor;
+    const rows = await this.prisma.message.findMany({
+      where: { companyId: user.companyId, direction: 'INBOUND', deleted: false, type: { not: 'CALL' }, createdAt: { gt: since } },
+      orderBy: { createdAt: 'asc' },
+      take: 20,
+      select: {
+        id: true, direction: true, type: true, body: true, caption: true, fileName: true, mediaUrl: true, createdAt: true,
+        conversation: {
+          select: {
+            id: true, archived: true, instanceId: true, departmentId: true,
+            instance: { select: { id: true, name: true } },
+            contact: { select: { name: true, pushName: true, phone: true, waId: true, avatarUrl: true } },
+          },
+        },
+      },
+    });
+    return {
+      now: (rows[rows.length - 1]?.createdAt ?? (parsed && since === parsed ? parsed : now)).toISOString(),
+      events: rows.map(({ conversation, mediaUrl, createdAt, ...message }) => ({ message: { ...message, mediaUrl: mediaUrl ? '1' : null }, conversation })),
+    };
+  }
+
+  // Audio de un cliente para que suene en el televisor. Solo audios: es lo único que el
+  // tablero reproduce, y un televisor no tiene por qué poder bajar otros archivos.
+  @Get('media/:messageId')
+  @AllowTvDevice()
+  async media(@CurrentUser() user: JwtUser, @Param('messageId') messageId: string, @Req() req: Request, @Res() res: Response) {
+    await streamMessageMedia(this.prisma, this.storage, { id: messageId, companyId: user.companyId, type: 'AUDIO', direction: 'INBOUND' }, req, res);
+  }
+
   // `from` = medianoche local de quien mira (igual que el resto del dashboard): "hoy" es el
   // día de Perú, no el de UTC.
   @Get()
+  @AllowTvDevice()
   async board(@CurrentUser() user: JwtUser, @Query('from') from?: string) {
     const companyId = user.companyId;
     const { companyName, settings } = await this.settingsOf(companyId);

@@ -57,8 +57,26 @@ function patchAuthItem(key: string, patch: Record<string, unknown>) {
 export function updateStoredUser(patch: Record<string, unknown>) { patchAuthItem('brainwsp_user', patch); }
 export function updateStoredCompany(patch: Record<string, unknown>) { patchAuthItem('brainwsp_company', patch); }
 
+// El tablero del televisor (/tv) se queda con su propia copia de la sesión, en el
+// sessionStorage de su ventana. Sin esto dependía de la pestaña del panel: con «Recuérdame»
+// la sesión vive en localStorage, compartido, y cuando el panel se cerraba por inactividad
+// (20 min sin tocarlo) borraba también la del tablero, que volvía al login en pleno día
+// (2026-12-30). Una ventana fijada tampoco borra la sesión de las demás si su token vence.
+let sessionPinned = false;
+export function pinSessionToWindow() {
+  if (typeof window === 'undefined') return;
+  sessionPinned = true;
+  for (const key of AUTH_KEYS) {
+    const value = readAuthItem(key);
+    if (value !== null) sessionStorage.setItem(key, value);
+  }
+}
+
 export function clearAuthSession() {
-  for (const key of AUTH_KEYS) { localStorage.removeItem(key); sessionStorage.removeItem(key); }
+  for (const key of AUTH_KEYS) {
+    sessionStorage.removeItem(key);
+    if (!sessionPinned) localStorage.removeItem(key);
+  }
 }
 
 const IMPERSONATOR_PREFIX = 'brainwsp_impersonator_';
