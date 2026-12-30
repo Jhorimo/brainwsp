@@ -219,6 +219,14 @@
 .tv-device strong { display: block; font-size: 15px; } .tv-device span { font-size: 13px; color: #5a6781; }
 .tv-button-ghost { background: #fff; color: #a82a32; border: 1px solid #f0c9cc; padding: 8px 14px; font-size: 14px; }
 
+/* Televisor recién abierto: pregunta por sonido y pantalla completa. */
+.tv-start { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 9; display: flex; align-items: center; justify-content: center; background: rgba(3,14,35,.5); animation: tv-veil-in .25s ease-out; }
+.tv-start-card { width: 560px; padding: 30px 34px; border-radius: 18px; background: #fff; color: #172033; box-shadow: 0 24px 60px rgba(0,0,0,.35); animation: tv-preview-in .3s ease-out; }
+.tv-start-card h2 { font-size: 26px; font-weight: 800; }
+.tv-start-card p { font-size: 18px; color: #5a6781; margin-top: 10px; }
+.tv-start-actions { margin-top: 26px; text-align: right; }
+.tv-start-actions .tv-button { font-size: 18px; padding: 12px 26px; margin-left: 12px; }
+
 /* Televisores antiguos (el navegador de un LG webOS 6 es un Chromium 79): no dibujan `gap` en
    cajas flex, así que aquí se repite cada separación con márgenes. Si agregas un `gap` en una
    caja flex de este archivo, agrega aquí su equivalente. */

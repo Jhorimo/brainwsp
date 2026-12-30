@@ -369,6 +369,22 @@ export default function TvPage() {
 
   const pickView = (next: TvView) => { rotationPausedUntilRef.current = Date.now() + ROTATION_PAUSE_MS; setView(next); };
 
+  // Televisor recién abierto: pregunta si activar sonido y pantalla completa. El navegador
+  // exige una pulsación para dejar sonar algo, así que no puede hacerse solo al cargar.
+  const [askStart, setAskStart] = useState(false);
+  useEffect(() => { if (mode === 'device') setAskStart(true); }, [mode]);
+  const acceptStart = useCallback(() => {
+    setAskStart(false);
+    void unlockTvAudio().then((ok) => {
+      if (!ok) return;
+      setSoundOn(true);
+      const sound = settingsRef.current?.sound;
+      if (sound) playTvTone(sound.tone, sound.volume);
+    });
+    if (!document.fullscreenElement) void document.documentElement.requestFullscreen?.().catch(() => undefined);
+  }, []);
+  const startVisible = askStart && board !== null;
+
   const toggleSound = async () => {
     if (soundOn) {
       setSoundOn(false);
@@ -576,6 +592,18 @@ export default function TvPage() {
         </section>
 
         {preview && <ChatPreview data={preview.data} closing={preview.closing} maskPhone={settings.privacy.maskPhone} />}
+        {startVisible && (
+          <div className="tv-start" role="dialog" aria-modal="true" aria-label="Activar sonido y pantalla completa">
+            <div className="tv-start-card">
+              <h2>¿Activar sonido y pantalla completa?</h2>
+              <p>Sonará un aviso con cada mensaje nuevo y se escucharán los audios de los clientes.</p>
+              <div className="tv-start-actions">
+                <button type="button" className="tv-button tv-button-soft" onClick={() => setAskStart(false)}>Sin sonido</button>
+                <button type="button" className="tv-button" autoFocus onClick={acceptStart}>Aceptar</button>
+              </div>
+            </div>
+          </div>
+        )}
 
         <footer className="tv-strip">
           {arrival ? (
