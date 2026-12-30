@@ -12,7 +12,8 @@ import { normalizeTvSettings, type TvSettings } from './tv-settings';
 // Cuánto hacia atrás se cuenta el "rezago" (chats sin contestar más viejos que la ventana de
 // la sala de espera). Más allá es historia que nadie va a atender desde el televisor.
 const BACKLOG_DAYS = 30;
-const WAITING_LIMIT = 60;
+const WAITING_PER_COLUMN = 10;
+const ACTIVE_WAIT_HOURS = 12;
 const ATTENDING_MINUTES = 15;
 const ATTENDING_LIMIT = 12;
 const PREVIEW_MESSAGES = 6;
@@ -196,6 +197,18 @@ export class TvController {
     // La ventana mira el ÚLTIMO mensaje, no el inicio de la espera: quien retoma hoy un chat
     // con un mensaje viejo sin responder tiene que verse, no quedar escondido en el rezago.
     const inWindow = waitingRows.filter((row) => row.lastAt >= windowStart);
+    // Cada columna de la sala lleva lo suyo. Antes se mandaban los 60 que más esperaban: con
+    // cientos de chats sin contestar eran todos «urgentes» de hace días y lo recién llegado no
+    // salía nunca (2026-12-30). En Urgente va primero lo que espera desde hace pocas horas (del
+    // más antiguo al más nuevo) y después lo viejo, de lo más reciente a lo más antiguo.
+    const warnAt = now.getTime() - settings.warnMinutes * 60_000;
+    const urgentAt = now.getTime() - settings.urgentMinutes * 60_000;
+    const activeAt = now.getTime() - ACTIVE_WAIT_HOURS * 3600_000;
+    const recent = inWindow.filter((row) => row.since.getTime() > warnAt).reverse();
+    const pending = inWindow.filter((row) => row.since.getTime() <= warnAt && row.since.getTime() > urgentAt);
+    const overdue = inWindow.filter((row) => row.since.getTime() <= urgentAt);
+    const urgent = [...overdue.filter((row) => row.since.getTime() >= activeAt), ...overdue.filter((row) => row.since.getTime() < activeAt).reverse()];
+    const shown = [...urgent.slice(0, WAITING_PER_COLUMN), ...pending.slice(0, WAITING_PER_COLUMN), ...recent.slice(0, WAITING_PER_COLUMN)];
     const waitingByUser = new Map<string, number>();
     for (const row of inWindow) if (row.assignedUserId) waitingByUser.set(row.assignedUserId, (waitingByUser.get(row.assignedUserId) || 0) + 1);
     // A quién se le cuenta cada respuesta: a quien la escribió en el panel; si salió del
@@ -253,7 +266,7 @@ export class TvController {
       settings,
       kpis: {
         waiting: inWindow.length,
-        longestSince: inWindow[0]?.since.toISOString() ?? null,
+        longestSince: (urgent[0] ?? pending[0] ?? recent[recent.length - 1])?.since.toISOString() ?? null,
         unassigned: unassignedWaiting,
         attending: humanAttending.length,
         askedToday: firstReply[0]?.asked ?? 0,
@@ -265,7 +278,8 @@ export class TvController {
         inboundToday: hourly.reduce((sum, row) => sum + row.inbound, 0),
         outboundToday: hourly.reduce((sum, row) => sum + row.outbound, 0),
       },
-      waiting: inWindow.slice(0, WAITING_LIMIT).map((row) => ({
+      waitingCounts: { urgente: urgent.length, esperando: pending.length, reciente: recent.length },
+      waiting: shown.map((row) => ({
         id: row.id,
         instanceId: row.instanceId,
         departmentId: row.departmentId,

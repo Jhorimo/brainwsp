@@ -343,8 +343,7 @@ export default function TvPage() {
     const out: Record<Bucket, TvWaiting[]> = { urgente: [], esperando: [], reciente: [] };
     if (!board) return out;
     for (const item of board.waiting) out[bucketOf(new Date(item.since).getTime(), now, board.settings.warnMinutes, board.settings.urgentMinutes)].push(item);
-    // Lo recién llegado, primero lo último; el resto ya viene del más antiguo al más nuevo.
-    out.reciente.reverse();
+    // El orden de cada columna lo decide el servidor (ver TvController.board).
     return out;
   }, [board, now]);
 
@@ -414,7 +413,7 @@ export default function TvPage() {
                     <span className={`tv-swatch tv-swatch-${bucket.key}`} aria-hidden="true" />
                     <strong>{bucket.title}</strong>
                     <span>{bucket.key === 'urgente' ? `más de ${settings.urgentMinutes} min` : bucket.key === 'esperando' ? `${settings.warnMinutes} a ${settings.urgentMinutes} min` : `menos de ${settings.warnMinutes} min`}</span>
-                    <b>{columns[bucket.key].length}</b>
+                    <b>{Math.max(columns[bucket.key].length, board.waitingCounts?.[bucket.key] ?? 0)}</b>
                   </div>
                   {columns[bucket.key].slice(0, 3).map((item) => {
                     const name = displayName(item.name, item.phone, settings.privacy.maskPhone);
@@ -432,7 +431,7 @@ export default function TvPage() {
                     );
                   })}
                   {columns[bucket.key].length === 0 && <div className="tv-empty">Nadie aquí</div>}
-                  {columns[bucket.key].length > 3 && <div className="tv-more">y {columns[bucket.key].length - 3} más</div>}
+                  {Math.max(columns[bucket.key].length, board.waitingCounts?.[bucket.key] ?? 0) > 3 && <div className="tv-more">y {Math.max(columns[bucket.key].length, board.waitingCounts?.[bucket.key] ?? 0) - 3} más</div>}
                 </div>
               ))}
               <aside className="tv-panel tv-agents-mini">

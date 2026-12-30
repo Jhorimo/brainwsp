@@ -48,6 +48,7 @@ export type TvBoard = {
   settings: TvSettings;
   kpis: { waiting: number; longestSince: string | null; unassigned: number; attending: number; askedToday: number; answeredOfAsked: number; firstReplySeconds: number | null; backlog: number; attendedToday: number; newChatsToday: number; inboundToday: number; outboundToday: number };
   waiting: TvWaiting[];
+  waitingCounts?: { urgente: number; esperando: number; reciente: number };
   attending: TvAttending[];
   agents: Array<{ id: string; name: string; role: string; attended: number; fromPanel: number; fromPhone: number; messages: number; attending: number; newChats: number; waiting: number }>;
   calls: { total: number; answered: number; missed: number; declined: number };
