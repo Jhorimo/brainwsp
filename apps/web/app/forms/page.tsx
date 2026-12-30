@@ -64,6 +64,13 @@ function ago(iso: string) {
   return `Hace ${Math.floor(minutes / 1440)} d`;
 }
 
+// «¿Quién te asesoró?»: si esa persona no tiene acceso, el CRM deja la respuesta libre. El nombre
+// que eligió el cliente se ve igual, para que quien la tome sepa con quién habló.
+const advisorOf = (item: Item, fields: Field[]) => {
+  const field = item.tomada_por ? undefined : fields.find((f) => f.tipo === 'vendedor' && item.datos[f.clave]);
+  return field ? `Asesoró: ${textOf(item.datos[field.clave])}` : '';
+};
+
 function Owner({ item, me }: { item: Item; me: string }) {
   if (!item.tomada_por) return <span className="kanban-card-assignee-name">Libre</span>;
   return (
@@ -132,7 +139,7 @@ function RowMenu({ item, actions }: { item: Item; actions: Actions }) {
   );
 }
 
-function Card({ item, me, actions, listFields }: { item: Item; me: string; actions: Actions; listFields: Field[] }) {
+function Card({ item, me, actions, listFields, advisor }: { item: Item; me: string; actions: Actions; listFields: Field[]; advisor: string }) {
   const blocked = !item.puede_mover_a.length;
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: item.id, disabled: blocked });
   return (
@@ -142,6 +149,7 @@ function Card({ item, me, actions, listFields }: { item: Item; me: string; actio
     >
       <div className="kanban-card-title-row"><strong>{item.titulo}</strong><RowMenu item={item} actions={actions} /></div>
       {listFields.map((f) => item.datos[f.clave] && <span className="kanban-card-meta" key={f.clave}>{textOf(item.datos[f.clave])}</span>)}
+      {advisor && <span className="kanban-card-meta">{advisor}</span>}
       <div className="kanban-card-footer">
         {item.puede_tomar
           ? <button className="button small" style={{ height: 26, fontSize: 10 }} onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { e.stopPropagation(); actions.take(item); }}>Tomar</button>
@@ -354,7 +362,7 @@ export default function FormsPage() {
                   const own = items.filter((i) => i.etapa?.id === stage.id);
                   return (
                     <Column key={stage.id} stage={stage} items={own.length} dragging={dragging}>
-                      {own.map((item) => <Card key={item.id} item={item} me={me} actions={actions} listFields={listFields} />)}
+                      {own.map((item) => <Card key={item.id} item={item} me={me} actions={actions} listFields={listFields} advisor={advisorOf(item, form.campos)} />)}
                     </Column>
                   );
                 })}
@@ -370,7 +378,7 @@ export default function FormsPage() {
                       <td><span className="row-main">{item.titulo}</span>{item.telefono && <span className="row-sub">{item.telefono}</span>}</td>
                       {listFields.map((f) => <td key={f.clave}>{textOf(item.datos[f.clave])}</td>)}
                       <td onClick={(e) => e.stopPropagation()}>{stageSelect(item)}</td>
-                      <td>{item.puede_tomar ? <button className="button small" onClick={(e) => { e.stopPropagation(); actions.take(item); }}>Tomar</button> : <Owner item={item} me={me} />}</td>
+                      <td>{item.puede_tomar ? <button className="button small" onClick={(e) => { e.stopPropagation(); actions.take(item); }}>Tomar</button> : <Owner item={item} me={me} />}{advisorOf(item, form.campos) && <span className="row-sub">{advisorOf(item, form.campos)}</span>}</td>
                       <td>{ago(item.created_at)}</td>
                       <td style={{ textAlign: 'right' }}><RowMenu item={item} actions={actions} /></td>
                     </tr>
