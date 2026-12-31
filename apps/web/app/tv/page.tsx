@@ -9,7 +9,7 @@ import { clearTvDevice, pollTvDevice, requestTvCode, TvDeviceGone, tvDeviceFetch
 import {
   bucketOf, clockLabel, displayName, hourlyLocal, initials, inQuietHours, maskPhone, previewText, toneFor, waitLabel,
   TV_TONE_LABELS, TV_VIEW_LABELS, type Bucket, type TvBoard, type TvSettings, type TvSong, type TvMusicJump, type TvTone, type TvView, type TvWaiting, type TvChatPreview, durationLabel, agentRows, featuredMedia } from '@/lib/tv';
-import { playTvTone, unlockTvAudio } from '@/lib/tv-sound';
+import { playTvTone, playTvToneMedia, unlockTvAudio } from '@/lib/tv-sound';
 import { loadYouTubeApi, youtubeId, youtubeInfo, youtubeThumb, YT_ENDED, YT_PLAYING, type YtPlayer } from '@/lib/tv-music';
 import './tv.css';
 
@@ -509,6 +509,21 @@ export default function TvPage() {
   }, []);
   const startVisible = askStart && board !== null;
 
+  // Prueba de sonido (se abre con /tv?prueba=sonido): compara en el propio televisor las dos
+  // formas de sonar el aviso, con y sin bajar la música, para ubicar qué suena mal.
+  const [soundTest, setSoundTest] = useState(false);
+  useEffect(() => { setSoundTest(new URLSearchParams(window.location.search).get('prueba') === 'sonido'); }, []);
+  const testTone = (media: boolean, duckMusic: boolean) => {
+    const sound = settingsRef.current?.sound;
+    if (!sound) return;
+    if (media) playTvToneMedia(sound.tone, sound.volume * masterRef.current);
+    else playTvTone(sound.tone, sound.volume * masterRef.current);
+    if (!duckMusic) return;
+    setToneDuck(true);
+    if (toneDuckTimerRef.current) window.clearTimeout(toneDuckTimerRef.current);
+    toneDuckTimerRef.current = window.setTimeout(() => setToneDuck(false), 2200);
+  };
+
   const toggleSound = async () => {
     if (soundOn) {
       setSoundOn(false);
@@ -772,6 +787,15 @@ export default function TvPage() {
           </div>
         </header>
 
+        {soundTest && soundOn && (
+          <div className="tv-test">
+            <b>Prueba de sonido</b>
+            <button type="button" onClick={() => testTone(false, false)}>1 · Aviso actual</button>
+            <button type="button" onClick={() => testTone(true, false)}>2 · Aviso nuevo</button>
+            <button type="button" onClick={() => testTone(false, true)}>3 · Actual y baja la música</button>
+            <button type="button" onClick={() => testTone(true, true)}>4 · Nuevo y baja la música</button>
+          </div>
+        )}
         {error && <div className="tv-error" role="status"><AlertTriangle size={20} aria-hidden="true" /> Sin conexión con el servidor; se muestran los últimos datos. {error}</div>}
 
         <section className="tv-kpis">

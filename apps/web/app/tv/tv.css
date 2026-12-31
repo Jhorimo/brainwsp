@@ -34,6 +34,9 @@
 .tv-volume button:hover { background: rgba(255,255,255,.18); }
 .tv-volume input { width: 130px; height: 28px; margin: 0; accent-color: #fff; }
 .tv-volume b { min-width: 58px; text-align: right; font-size: 17px; font-weight: 600; }
+.tv-test { position: absolute; left: 40px; right: 40px; bottom: 16px; z-index: 60; display: flex; align-items: center; padding: 14px 20px; border-radius: 16px; background: #111a33; color: #fff; font-size: 20px; box-shadow: 0 10px 30px rgba(0,0,0,.35); }
+.tv-test b { margin-right: 20px; }
+.tv-test button { margin-right: 14px; padding: 14px 22px; font-size: 20px; font-weight: 700; border: 0; border-radius: 12px; background: #fff; color: #213786; }
 .tv-sound-off { background: var(--tv-accent); border-color: var(--tv-accent); animation: tv-pulse 1.6s ease-out infinite; }
 .tv-icon { width: 46px; height: 46px; display: grid; place-items: center; border-radius: 12px; border: 0; background: transparent; color: inherit; }
 .tv-icon:hover { background: rgba(127,127,127,.2); }

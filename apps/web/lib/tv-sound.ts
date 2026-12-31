@@ -49,3 +49,52 @@ export function playTvTone(tone: TvTone, volume: number) {
     osc.stop(t0 + note.length + 0.05);
   }
 }
+
+// El mismo tono, pero como archivo de sonido (WAV generado aquí mismo) que suena por un
+// elemento de audio, igual que los audios de los clientes. En algunos televisores el sonido
+// sintetizado en vivo se mezcla mal con un video que ya está sonando; este camino usa la
+// misma salida que el resto. Por ahora solo se usa en la prueba de sonido del tablero.
+const RATE = 44100;
+const wavUrls: Partial<Record<TvTone, string>> = {};
+
+function toneWav(tone: TvTone) {
+  const cached = wavUrls[tone];
+  if (cached) return cached;
+  const notes = TONES[tone];
+  const seconds = Math.max(...notes.map((note) => note.at + note.length)) + 0.1;
+  const total = Math.ceil(seconds * RATE);
+  const mix = new Float32Array(total);
+  const attack = 0.015;
+  for (const note of notes) {
+    const from = Math.floor(note.at * RATE);
+    const count = Math.floor(note.length * RATE);
+    for (let i = 0; i < count && from + i < total; i++) {
+      const t = i / RATE;
+      // Misma envolvente que el tono en vivo: sube en 15 ms y se apaga hasta el final.
+      const level = t < attack ? 0.0001 * Math.pow(0.35 / 0.0001, t / attack) : 0.35 * Math.pow(0.0001 / 0.35, (t - attack) / (note.length - attack));
+      const phase = note.freq * t;
+      const wave = note.type === 'triangle' ? 4 * Math.abs(phase - Math.floor(phase + 0.5)) - 1 : Math.sin(2 * Math.PI * phase);
+      mix[from + i] += wave * level;
+    }
+  }
+  const view = new DataView(new ArrayBuffer(44 + total * 2));
+  const text = (at: number, value: string) => { for (let i = 0; i < value.length; i++) view.setUint8(at + i, value.charCodeAt(i)); };
+  text(0, 'RIFF'); view.setUint32(4, 36 + total * 2, true); text(8, 'WAVE'); text(12, 'fmt ');
+  view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, RATE, true); view.setUint32(28, RATE * 2, true); view.setUint16(32, 2, true); view.setUint16(34, 16, true);
+  text(36, 'data'); view.setUint32(40, total * 2, true);
+  for (let i = 0; i < total; i++) view.setInt16(44 + i * 2, Math.max(-1, Math.min(1, mix[i])) * 32767, true);
+  const url = URL.createObjectURL(new Blob([view.buffer], { type: 'audio/wav' }));
+  wavUrls[tone] = url;
+  return url;
+}
+
+export function playTvToneMedia(tone: TvTone, volume: number) {
+  if (volume <= 0) return;
+  try {
+    const el = new Audio(toneWav(tone));
+    el.volume = Math.min(1, volume);
+    const play = el.play();
+    if (play) play.catch(() => {});
+  } catch { /* sin sonido en este navegador */ }
+}
