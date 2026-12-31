@@ -15,9 +15,12 @@ export type TvSettings = {
   audio: { autoplay: boolean; maxSeconds: number; quietFrom: string | null; quietTo: string | null };
   images: { autoShow: boolean; seconds: number };
   videos: { autoShow: boolean; maxSeconds: number };
+  music: { enabled: boolean; volume: number; intro: boolean; items: TvSong[] };
   privacy: { hideText: boolean; maskPhone: boolean };
   rotation: { enabled: boolean; seconds: number; views: TvView[] };
 };
+
+export type TvSong = { id: string; title: string };
 
 export type TvWaiting = {
   id: string; instanceId: string; departmentId: string | null; name: string | null; phone: string | null; avatarUrl: string | null;

@@ -19,6 +19,7 @@ export interface TvSettings {
   audio: { autoplay: boolean; maxSeconds: number; quietFrom: string | null; quietTo: string | null };
   images: { autoShow: boolean; seconds: number };
   videos: { autoShow: boolean; maxSeconds: number };
+  music: { enabled: boolean; volume: number; intro: boolean; items: Array<{ id: string; title: string }> };
   privacy: { hideText: boolean; maskPhone: boolean };
   rotation: { enabled: boolean; seconds: number; views: TvView[] };
 }
@@ -36,6 +37,7 @@ export const DEFAULT_TV_SETTINGS: TvSettings = {
   audio: { autoplay: true, maxSeconds: 60, quietFrom: null, quietTo: null },
   images: { autoShow: true, seconds: 5 },
   videos: { autoShow: true, maxSeconds: 30 },
+  music: { enabled: false, volume: 0.4, intro: true, items: [] },
   privacy: { hideText: false, maskPhone: true },
   // Por defecto el tablero se queda en la sala de espera, que es la vista útil; rotar es opcional.
   rotation: { enabled: false, seconds: 25, views: [...TV_VIEWS] },
@@ -51,6 +53,18 @@ const oneOf = <T extends string>(value: unknown, options: readonly T[], fallback
 const ids = (value: unknown) => (Array.isArray(value) ? [...new Set(value.filter((v): v is string => typeof v === 'string' && /^[0-9a-f-]{36}$/i.test(v)))].slice(0, 200) : []);
 const hhmm = (value: unknown) => (typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value) ? value : null);
 
+// Canciones de YouTube que suenan de fondo: solo el id del video (11 caracteres) y su título.
+const songs = (value: unknown) => {
+  const out: Array<{ id: string; title: string }> = [];
+  for (const item of Array.isArray(value) ? value : []) {
+    const { id, title } = obj(item);
+    if (typeof id !== 'string' || !/^[\w-]{11}$/.test(id) || out.some((song) => song.id === id)) continue;
+    out.push({ id, title: typeof title === 'string' ? title.trim().slice(0, 120) : '' });
+    if (out.length === 50) break;
+  }
+  return out;
+};
+
 export function normalizeTvSettings(input: unknown): TvSettings {
   const d = DEFAULT_TV_SETTINGS;
   const raw = obj(input);
@@ -58,6 +72,7 @@ export function normalizeTvSettings(input: unknown): TvSettings {
   const audio = obj(raw.audio);
   const images = obj(raw.images);
   const videos = obj(raw.videos);
+  const music = obj(raw.music);
   const privacy = obj(raw.privacy);
   const rotation = obj(raw.rotation);
   const warnMinutes = Math.round(num(raw.warnMinutes, d.warnMinutes, 1, 720));
@@ -89,6 +104,7 @@ export function normalizeTvSettings(input: unknown): TvSettings {
     },
     images: { autoShow: bool(images.autoShow, d.images.autoShow), seconds: Math.round(num(images.seconds, d.images.seconds, 2, 30)) },
     videos: { autoShow: bool(videos.autoShow, d.videos.autoShow), maxSeconds: Math.round(num(videos.maxSeconds, d.videos.maxSeconds, 5, 180)) },
+    music: { enabled: bool(music.enabled, d.music.enabled), volume: num(music.volume, d.music.volume, 0, 1), intro: bool(music.intro, d.music.intro), items: songs(music.items) },
     privacy: { hideText: bool(privacy.hideText, d.privacy.hideText), maskPhone: bool(privacy.maskPhone, d.privacy.maskPhone) },
     rotation: {
       enabled: bool(rotation.enabled, d.rotation.enabled),

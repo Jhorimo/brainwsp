@@ -27,7 +27,7 @@
 .tv-tabs { display: flex; gap: 6px; background: var(--tv-header-soft); padding: 6px; border-radius: 14px; }
 .tv-tabs button { font-size: 18px; font-weight: 600; padding: 11px 20px; border-radius: 10px; border: 0; background: transparent; color: #dbe6fb; white-space: nowrap; }
 .tv-tabs button[aria-pressed="true"] { background: #fff; color: #213786; font-weight: 700; }
-.tv-header-right { margin-left: auto; display: flex; align-items: center; gap: 14px; }
+.tv-header-right { flex: none; white-space: nowrap; margin-left: auto; display: flex; align-items: center; gap: 14px; }
 .tv-sound { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 600; color: #fff; background: transparent; border: 1px solid rgba(255,255,255,.35); border-radius: 999px; padding: 10px 18px; }
 .tv-sound-off { background: var(--tv-accent); border-color: var(--tv-accent); animation: tv-pulse 1.6s ease-out infinite; }
 .tv-icon { width: 46px; height: 46px; display: grid; place-items: center; border-radius: 12px; border: 0; background: transparent; color: inherit; }
@@ -233,6 +233,42 @@
 .tv-photo-timer div { height: 100%; background: #e4007c; transform-origin: left; animation: tv-photo-run linear both; }
 @keyframes tv-photo-run { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 
+/* Música de fondo. El reproductor es una sola caja que viaja: grande y centrada cuando empieza
+   la canción, pequeña sobre su hueco del encabezado después (left/top los pone la página). */
+.tv-music-slot { flex: 0 100 400px; min-width: 190px; display: flex; align-items: center; height: 60px; padding: 0 16px 0 8px; border-radius: 14px; background: var(--tv-header-soft); animation: tv-veil-in .6s ease-out; }
+.tv-music-thumb { flex: none; width: 80px; height: 45px; border-radius: 8px; background: #000; margin-right: 14px; }
+/* El título casi nunca cabe en el encabezado: pasa de derecha a izquierda, como en una radio. */
+.tv-music-name { flex: 1; min-width: 0; font-size: 17px; font-weight: 700; color: #fff; white-space: nowrap; overflow: hidden; }
+.tv-music-name span { display: inline-block; padding-left: 100%; animation: tv-marquee 16s linear infinite; }
+@keyframes tv-marquee { from { transform: translateX(0); } to { transform: translateX(-100%); } }
+.tv-eq { flex: none; display: inline-flex; align-items: flex-end; height: 26px; margin-right: 12px; }
+.tv-eq i { display: block; width: 5px; height: 100%; margin-right: 3px; border-radius: 3px; background: #6fe3b4; transform-origin: bottom; animation: tv-eq .7s ease-in-out infinite alternate; }
+.tv-eq i:nth-child(2) { animation-duration: .5s; animation-delay: -.2s; }
+.tv-eq i:nth-child(3) { animation-duration: .85s; animation-delay: -.5s; }
+.tv-eq i:nth-child(4) { animation-duration: .6s; animation-delay: -.1s; }
+.tv-eq i:nth-child(5) { animation-duration: .75s; animation-delay: -.4s; margin-right: 0; }
+@keyframes tv-eq { from { transform: scaleY(.18); } to { transform: scaleY(1); } }
+.tv-music-player { position: absolute; z-index: 6; width: 80px; height: 45px; border-radius: 8px; overflow: hidden; background: #000; pointer-events: none; transition: left .9s cubic-bezier(.65,0,.2,1), top .9s cubic-bezier(.65,0,.2,1), width .9s cubic-bezier(.65,0,.2,1), height .9s cubic-bezier(.65,0,.2,1), border-radius .9s; }
+.tv-music-player iframe { display: block; width: 100%; height: 100%; border: 0; }
+.tv-music-player.tv-music-big { left: 480px; top: 150px; width: 960px; height: 540px; border-radius: 20px; }
+.tv-music-hidden { visibility: hidden; }
+.tv-music-veil { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 5; background: rgba(6,13,34,.74); opacity: 0; pointer-events: none; transition: opacity .6s ease; }
+.tv-music-card { position: absolute; z-index: 5; left: 440px; top: 110px; width: 1040px; height: 800px; padding: 612px 48px 0; border-radius: 30px; background: var(--tv-surface); color: var(--tv-text); text-align: center; box-shadow: 0 30px 80px rgba(0,0,0,.45); opacity: 0; transform: scale(.9); pointer-events: none; transition: opacity .5s ease, transform .6s cubic-bezier(.2,.8,.2,1); }
+.tv-music-veil.tv-music-on { opacity: 1; }
+.tv-music-card.tv-music-on { opacity: 1; transform: none; }
+.tv-music-card .tv-eyebrow { justify-content: center; font-size: 18px; }
+.tv-music-card .tv-eq { height: 30px; }
+.tv-music-card .tv-eq i { background: #e4007c; }
+.tv-music-card strong { display: block; margin-top: 14px; font-size: 44px; font-weight: 800; line-height: 1.15; max-height: 102px; overflow: hidden; }
+.tv-inline { display: flex; align-items: center; }
+.tv-inline input { flex: 1; min-width: 0; margin-right: 8px; }
+.tv-song { display: flex; align-items: center; padding: 8px 10px; border: 1px solid #e7ebf2; border-radius: 10px; }
+.tv-song img { flex: none; width: 64px; height: 36px; border-radius: 6px; object-fit: cover; margin-right: 10px; background: #000; }
+.tv-song div { flex: 1; min-width: 0; margin-right: 8px; }
+.tv-song strong { display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tv-song span { font-size: 12px; color: #5a6781; }
+.tv-song .tv-button { padding: 7px 12px; font-size: 13px; margin-left: 6px; }
+
 /* Televisor recién abierto: pregunta por sonido y pantalla completa. */
 .tv-start { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 9; display: flex; align-items: center; justify-content: center; background: rgba(3,14,35,.5); animation: tv-veil-in .25s ease-out; }
 .tv-start-card { width: 560px; padding: 30px 34px; border-radius: 18px; background: #fff; color: #172033; box-shadow: 0 24px 60px rgba(0,0,0,.35); animation: tv-preview-in .3s ease-out; }
@@ -247,6 +283,7 @@
 @supports not (aspect-ratio: 1 / 1) {
   .tv-root .tv-loading > * + * { margin-top: 24px; }
   .tv-root .tv-header > * + * { margin-left: 24px; }
+  .tv-root .tv-music-slot { margin-right: 24px; }
   .tv-root .tv-tabs > * + * { margin-left: 6px; }
   .tv-root .tv-header-right > * + * { margin-left: 14px; }
   .tv-root .tv-sound > * + * { margin-left: 10px; }

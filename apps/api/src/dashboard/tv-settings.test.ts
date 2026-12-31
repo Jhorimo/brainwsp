@@ -33,3 +33,9 @@ test('rotación sin vistas vuelve a todas, y el silencio con las dos horas se gu
   assert.equal(s.rotation.views.length, 4);
   assert.deepEqual([s.audio.quietFrom, s.audio.quietTo], ['20:00', '08:30']);
 });
+
+test('la música guarda solo videos de YouTube válidos, sin repetir', () => {
+  const s = normalizeTvSettings({ music: { enabled: true, volume: 5, items: [{ id: 'dQw4w9WgXcQ', title: '  Una canción  ' }, { id: 'dQw4w9WgXcQ' }, { id: 'malo' }, 'x', { id: 'aaaaaaaaaa_', title: 7 }] } });
+  assert.deepEqual(s.music, { enabled: true, volume: 1, intro: true, items: [{ id: 'dQw4w9WgXcQ', title: 'Una canción' }, { id: 'aaaaaaaaaa_', title: '' }] });
+  assert.deepEqual(normalizeTvSettings({}).music, { enabled: false, volume: 0.4, intro: true, items: [] });
+});
