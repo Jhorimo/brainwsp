@@ -22,6 +22,7 @@ const EMPTY_SONGS: TvSong[] = [];
 const DEFAULT_MUSIC: TvSettings['music'] = { enabled: false, volume: 0.4, intro: true, items: [] };
 // La canción que empieza se muestra en grande este tiempo y luego baja al encabezado.
 const MUSIC_INTRO_MS = 8000;
+const MASTER_KEY = 'brainwsp.tv.volume';
 const STAGE_H = 1080;
 const REFRESH_MS = 30_000;
 const FEED_MS = 4000;
@@ -144,6 +145,11 @@ export default function TvPage() {
   const [track, setTrack] = useState<TvSong | null>(null);
   const [musicBig, setMusicBig] = useState(false);
   const [toneDuck, setToneDuck] = useState(false);
+  // Volumen general de esta pantalla (se guarda en este navegador): multiplica avisos,
+  // audios, videos y música, para subir o bajar todo desde el propio televisor.
+  const [master, setMaster] = useState(1);
+  const masterRef = useRef(1);
+  const musicNowRef = useRef(0);
   const toneDuckTimerRef = useRef<number | null>(null);
   const [miniAt, setMiniAt] = useState({ left: 1200, top: 24 });
   const songsRef = useRef<TvSong[]>(EMPTY_SONGS);
@@ -211,6 +217,18 @@ export default function TvPage() {
   const settings = board?.settings ?? null;
   settingsRef.current = settings;
   soundOnRef.current = soundOn;
+  masterRef.current = master;
+  useEffect(() => {
+    const saved = Number(window.localStorage.getItem(MASTER_KEY));
+    if (window.localStorage.getItem(MASTER_KEY) !== null && saved >= 0 && saved <= 1) setMaster(saved);
+  }, []);
+  const changeMaster = (value: number) => {
+    setMaster(value);
+    try { window.localStorage.setItem(MASTER_KEY, String(value)); } catch { /* sin almacenamiento: vale solo hasta recargar */ }
+    const base = settingsRef.current?.sound.volume ?? 0.7;
+    if (audioElRef.current) audioElRef.current.volume = base * value;
+    if (videoElRef.current) videoElRef.current.volume = base * value;
+  };
 
   const load = useCallback(async () => {
     const midnight = new Date();
@@ -252,7 +270,7 @@ export default function TvPage() {
       let finished = false;
       audioElRef.current = el;
       el.preload = 'auto';
-      el.volume = current?.sound.volume ?? 0.7;
+      el.volume = (current?.sound.volume ?? 0.7) * masterRef.current;
       const done = (note?: string) => {
         if (finished) return;
         finished = true;
@@ -324,7 +342,7 @@ export default function TvPage() {
     const el = videoElRef.current;
     if (!videoId || !el) return;
     const maxSeconds = settingsRef.current?.videos?.maxSeconds ?? 30;
-    el.volume = settingsRef.current?.sound.volume ?? 0.7;
+    el.volume = (settingsRef.current?.sound.volume ?? 0.7) * masterRef.current;
     el.muted = !soundOnRef.current || Boolean(audioElRef.current);
     const play = el.play();
     if (play) play.catch(() => { el.muted = true; const again = el.play(); if (again) again.catch(() => {}); });
@@ -372,7 +390,7 @@ export default function TvPage() {
     }
     if (!soundOnRef.current) return;
     if (current.sound.enabled && (current.sound.onEvery === 'message' || !alreadyWaiting)) {
-      playTvTone(current.sound.tone, audioElRef.current ? current.sound.volume * 0.3 : current.sound.volume);
+      playTvTone(current.sound.tone, (audioElRef.current ? current.sound.volume * 0.3 : current.sound.volume) * masterRef.current);
       // La música baja un momento para que el aviso se oiga limpio.
       setToneDuck(true);
       if (toneDuckTimerRef.current) window.clearTimeout(toneDuckTimerRef.current);
@@ -485,7 +503,7 @@ export default function TvPage() {
       if (!ok) return;
       setSoundOn(true);
       const sound = settingsRef.current?.sound;
-      if (sound) playTvTone(sound.tone, sound.volume);
+      if (sound) playTvTone(sound.tone, sound.volume * masterRef.current);
     });
     if (!document.fullscreenElement) void document.documentElement.requestFullscreen?.().catch(() => undefined);
   }, []);
@@ -502,7 +520,7 @@ export default function TvPage() {
     }
     const ok = await unlockTvAudio();
     setSoundOn(ok);
-    if (ok && settings) playTvTone(settings.sound.tone, settings.sound.volume);
+    if (ok && settings) playTvTone(settings.sound.tone, settings.sound.volume * master);
     if (!ok) setAudioNote('Este navegador no permitió activar el sonido.');
   };
 
@@ -514,7 +532,9 @@ export default function TvPage() {
   const songsKey = songs.map((song) => song.id).join(',');
   const musicActive = Boolean(music?.enabled && songs.length && soundOn && (mode === 'user' || mode === 'device'));
   // El aviso y la voz de un cliente (audio o video) mandan: la música baja mientras suenan.
-  const musicLevel = Math.round((music?.volume ?? 0.4) * 100 * (audio || toneDuck || photo?.kind === 'video' ? 0.2 : 1));
+  // Con la voz baja más que con el tono corto del aviso.
+  const duck = audio || photo?.kind === 'video' ? 0.2 : toneDuck ? 0.4 : 1;
+  const musicLevel = Math.round((music?.volume ?? 0.4) * 100 * master * duck);
   songsRef.current = songs;
   musicLevelRef.current = musicLevel;
   musicIntroRef.current = music?.intro !== false;
@@ -534,6 +554,7 @@ export default function TvPage() {
     // Una sola canción en bucle no se anuncia en grande cada vez que vuelve a empezar.
     if (!repeated && musicIntroRef.current) setMusicBig(true);
     player.loadVideoById(song.id);
+    musicNowRef.current = musicLevelRef.current;
     player.setVolume(musicLevelRef.current);
     if (musicWatchRef.current) window.clearTimeout(musicWatchRef.current);
     // Si en un minuto no arrancó (margen para un anuncio de YouTube), cuenta como fallo.
@@ -587,6 +608,8 @@ export default function TvPage() {
             if (event.data === YT_PLAYING) {
               if (musicWatchRef.current) window.clearTimeout(musicWatchRef.current);
               musicErrorsRef.current = 0;
+              // Cada video nuevo arranca con el volumen que toca ahora, no con uno anterior.
+              player.setVolume(Math.round(musicNowRef.current));
               if (musicIdRef.current && reportedRef.current !== musicIdRef.current) { reportedRef.current = musicIdRef.current; reportMusic({ id: musicIdRef.current }); }
               const data = player.getVideoData ? player.getVideoData() : undefined;
               const title = data && data.title ? data.title : '';
@@ -639,7 +662,21 @@ export default function TvPage() {
     else playSong(musicIndexRef.current);
   }, [songsKey, playSong]);
 
-  useEffect(() => { if (musicPlayerRef.current) musicPlayerRef.current.setVolume(musicLevel); }, [musicLevel]);
+  // El volumen de la música nunca salta: baja en un tercio de segundo y vuelve a subir
+  // despacio (2 s), para que al terminar un aviso no «pegue» de golpe.
+  useEffect(() => {
+    const from = musicNowRef.current;
+    if (from === musicLevel) return;
+    const total = musicLevel < from ? 300 : 2000;
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      const part = Math.min(1, (Date.now() - started) / total);
+      musicNowRef.current = from + (musicLevel - from) * part;
+      if (musicPlayerRef.current) musicPlayerRef.current.setVolume(Math.round(musicNowRef.current));
+      if (part >= 1) window.clearInterval(timer);
+    }, 50);
+    return () => window.clearInterval(timer);
+  }, [musicLevel]);
 
   const trackId = track?.id;
   useEffect(() => {
@@ -715,10 +752,20 @@ export default function TvPage() {
             </div>
           )}
           <div className="tv-header-right">
-            <button type="button" className={`tv-sound${soundOn ? '' : ' tv-sound-off'}`} onClick={() => void toggleSound()}>
-              {soundOn ? <Volume2 size={24} aria-hidden="true" /> : <VolumeX size={24} aria-hidden="true" />}
-              {soundOn ? 'Sonido activo' : 'Activar sonido'}
-            </button>
+            {soundOn ? (
+              <div className="tv-volume">
+                <button type="button" aria-label="Silenciar el tablero" title="Silenciar el tablero" onClick={() => void toggleSound()}>
+                  {master > 0 ? <Volume2 size={24} aria-hidden="true" /> : <VolumeX size={24} aria-hidden="true" />}
+                </button>
+                <input type="range" aria-label="Volumen general de esta pantalla" min={0} max={1} step={0.05} value={master} onChange={(event) => changeMaster(Number(event.target.value))} />
+                <b>{Math.round(master * 100)} %</b>
+              </div>
+            ) : (
+              <button type="button" className="tv-sound tv-sound-off" onClick={() => void toggleSound()}>
+                <VolumeX size={24} aria-hidden="true" />
+                Activar sonido
+              </button>
+            )}
             {canConfigure && <button type="button" className="tv-icon" aria-label="Ajustes del tablero" title="Ajustes del tablero" onClick={() => setSettingsOpen(true)}><Settings size={24} /></button>}
             <button type="button" className="tv-icon" aria-label="Pantalla completa" title="Pantalla completa" onClick={() => { if (document.fullscreenElement) void document.exitFullscreen(); else void document.documentElement.requestFullscreen().catch(() => {}); }}><Maximize size={24} /></button>
             <div className="tv-clock">{clock}</div>
