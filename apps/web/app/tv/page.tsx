@@ -5,10 +5,10 @@ import { useRouter } from 'next/navigation';
 import { io } from 'socket.io-client';
 import { AlertTriangle, Maximize, Mic, PhoneIncoming, PhoneMissed, PhoneOff, Settings, Volume2, VolumeX, X } from 'lucide-react';
 import { apiFetch, getStoredUser, getToken, mediaUrl, pinSessionToWindow, SOCKET_URL } from '@/lib/api';
-import { clearTvDevice, pollTvDevice, requestTvCode, TvDeviceGone, tvDeviceFetch, tvDeviceToken, tvImageUrl, tvMediaUrl, tvVideoUrl } from '@/lib/tv-device';
+import { clearTvDevice, pollTvDevice, requestTvCode, TvDeviceGone, tvDeviceFetch, tvDevicePost, tvDeviceToken, tvImageUrl, tvMediaUrl, tvVideoUrl } from '@/lib/tv-device';
 import {
   bucketOf, clockLabel, displayName, hourlyLocal, initials, inQuietHours, maskPhone, previewText, toneFor, waitLabel,
-  TV_TONE_LABELS, TV_VIEW_LABELS, type Bucket, type TvBoard, type TvSettings, type TvSong, type TvTone, type TvView, type TvWaiting, type TvChatPreview, durationLabel, agentRows, featuredMedia } from '@/lib/tv';
+  TV_TONE_LABELS, TV_VIEW_LABELS, type Bucket, type TvBoard, type TvSettings, type TvSong, type TvMusicJump, type TvTone, type TvView, type TvWaiting, type TvChatPreview, durationLabel, agentRows, featuredMedia } from '@/lib/tv';
 import { playTvTone, unlockTvAudio } from '@/lib/tv-sound';
 import { loadYouTubeApi, youtubeId, youtubeInfo, youtubeThumb, YT_ENDED, YT_PLAYING, type YtPlayer } from '@/lib/tv-music';
 import './tv.css';
@@ -157,7 +157,12 @@ export default function TvPage() {
   const musicErrorsRef = useRef(0);
   const musicWatchRef = useRef<number | null>(null);
   const musicRetryRef = useRef<number | null>(null);
-  const songFailedRef = useRef<() => void>(() => {});
+  const songFailedRef = useRef<(code?: number) => void>(() => {});
+  const applyJumpRef = useRef<(jump?: TvMusicJump | null) => void>(() => {});
+  const jumpSeenRef = useRef<number | null>(null);
+  const jumpPendingRef = useRef('');
+  const reportedRef = useRef('');
+  const attemptFailedRef = useRef(false);
   const [mode, setMode] = useState<Mode | null>(null);
   const modeRef = useRef<Mode | null>(null);
   modeRef.current = mode;
@@ -218,6 +223,7 @@ export default function TvPage() {
       const data = asDevice ? await tvDeviceFetch<TvBoard>(path) : await apiFetch<TvBoard>(path);
       waitingIdsRef.current = new Set(data.waiting.map((item) => item.id));
       setBoard(data);
+      applyJumpRef.current(data.musicJump);
       setError('');
     } catch (err) {
       // Televisor desconectado desde el panel (o vencido): vuelve a mostrar un código.
@@ -410,8 +416,9 @@ export default function TvPage() {
         busy = true;
         try {
           const first = cursor === '';
-          const data = await tvDeviceFetch<{ now: string; events: RealtimeEvent[] }>(`/dashboard/tv/feed${first ? '' : `?after=${encodeURIComponent(cursor)}`}`);
+          const data = await tvDeviceFetch<{ now: string; events: RealtimeEvent[]; musicJump?: TvMusicJump | null }>(`/dashboard/tv/feed${first ? '' : `?after=${encodeURIComponent(cursor)}`}`);
           cursor = data.now;
+          applyJumpRef.current(data.musicJump);
           // La primera respuesta solo fija el punto de partida: no se anuncia lo que ya estaba.
           if (!first) data.events.forEach(handleMessage);
         } catch (err) {
@@ -521,16 +528,27 @@ export default function TvPage() {
     const repeated = musicIdRef.current === song.id;
     musicIndexRef.current = at;
     musicIdRef.current = song.id;
+    reportedRef.current = '';
+    attemptFailedRef.current = false;
     setTrack({ id: song.id, title: song.title });
     // Una sola canción en bucle no se anuncia en grande cada vez que vuelve a empezar.
     if (!repeated && musicIntroRef.current) setMusicBig(true);
     player.loadVideoById(song.id);
     player.setVolume(musicLevelRef.current);
     if (musicWatchRef.current) window.clearTimeout(musicWatchRef.current);
-    // Si en 25 s no arrancó, se trata como una canción que falló.
-    musicWatchRef.current = window.setTimeout(() => songFailedRef.current(), 25_000);
+    // Si en un minuto no arrancó (margen para un anuncio de YouTube), cuenta como fallo.
+    musicWatchRef.current = window.setTimeout(() => songFailedRef.current(0), 60_000);
   }, []);
-  songFailedRef.current = () => {
+  // El tablero le cuenta al servidor qué suena y qué no pudo reproducir, para verlo en Ajustes.
+  const reportMusic = (body: { id: string | null } | { failed: string; code: number }) => {
+    if (modeRef.current === 'device') tvDevicePost('/dashboard/tv/music/now', body);
+    else void apiFetch('/dashboard/tv/music/now', { method: 'POST', body: JSON.stringify(body) }).catch(() => {});
+  };
+  songFailedRef.current = (code = 0) => {
+    // YouTube avisa el mismo error más de una vez: cada intento cuenta un solo fallo.
+    if (attemptFailedRef.current) return;
+    attemptFailedRef.current = true;
+    if (musicIdRef.current) reportMusic({ failed: musicIdRef.current, code });
     if (musicWatchRef.current) window.clearTimeout(musicWatchRef.current);
     if (musicRetryRef.current) window.clearTimeout(musicRetryRef.current);
     musicErrorsRef.current += 1;
@@ -569,13 +587,14 @@ export default function TvPage() {
             if (event.data === YT_PLAYING) {
               if (musicWatchRef.current) window.clearTimeout(musicWatchRef.current);
               musicErrorsRef.current = 0;
+              if (musicIdRef.current && reportedRef.current !== musicIdRef.current) { reportedRef.current = musicIdRef.current; reportMusic({ id: musicIdRef.current }); }
               const data = player.getVideoData ? player.getVideoData() : undefined;
               const title = data && data.title ? data.title : '';
               if (title) setTrack((current) => (current && !current.title ? { ...current, title } : current));
             }
             if (event.data === YT_ENDED) playSong(musicIndexRef.current + 1);
           },
-          onError: () => { if (!cancelled) songFailedRef.current(); },
+          onError: (event) => { if (!cancelled) songFailedRef.current(typeof event.data === 'number' ? event.data : 0); },
         },
       });
       created = player;
@@ -586,6 +605,7 @@ export default function TvPage() {
       if (musicRetryRef.current) window.clearTimeout(musicRetryRef.current);
       musicPlayerRef.current = null;
       musicIdRef.current = '';
+      if (reportedRef.current) { reportedRef.current = ''; reportMusic({ id: null }); }
       try { if (created) created.destroy(); } catch { /* el reproductor ya no estaba */ }
       host.innerHTML = '';
       setTrack(null);
@@ -593,9 +613,27 @@ export default function TvPage() {
     };
   }, [musicActive, playSong]);
 
+  // «Reproducir esta ahora» pedido desde Ajustes. Lo primero que llega solo fija el punto de
+  // partida (no se repite un salto viejo al abrir el tablero).
+  applyJumpRef.current = (jump) => {
+    const at = jump ? jump.at : 0;
+    if (jumpSeenRef.current === null) { jumpSeenRef.current = at; return; }
+    if (!jump || at <= jumpSeenRef.current) return;
+    jumpSeenRef.current = at;
+    const index = songsRef.current.findIndex((song) => song.id === jump.id);
+    // Canción recién guardada que este tablero aún no tiene: se pide la lista y se salta al llegar.
+    if (index < 0) { jumpPendingRef.current = jump.id; void load(); return; }
+    if (!musicPlayerRef.current) return;
+    musicIdRef.current = '';
+    musicErrorsRef.current = 0;
+    playSong(index);
+  };
+
   // La lista cambió mientras sonaba: si la canción actual sigue en ella no se corta.
   useEffect(() => {
     if (!musicPlayerRef.current) return;
+    const wanted = jumpPendingRef.current ? songsRef.current.findIndex((song) => song.id === jumpPendingRef.current) : -1;
+    if (wanted >= 0) { jumpPendingRef.current = ''; musicIdRef.current = ''; musicErrorsRef.current = 0; playSong(wanted); return; }
     const at = songsRef.current.findIndex((song) => song.id === musicIdRef.current);
     if (at >= 0) musicIndexRef.current = at;
     else playSong(musicIndexRef.current);
@@ -893,7 +931,7 @@ export default function TvPage() {
         </footer>
       </div>
 
-      {settingsOpen && <SettingsDrawer current={settings} onClose={() => setSettingsOpen(false)} onSaved={() => { setSettingsOpen(false); void load(); }} />}
+      {settingsOpen && <SettingsDrawer current={settings} onClose={() => setSettingsOpen(false)} onSaved={() => { setSettingsOpen(false); void load(); }} onJump={() => void load()} />}
     </div>
   );
 }
@@ -1025,7 +1063,35 @@ function DevicesSection() {
   );
 }
 
-function MusicSection({ value, onChange }: { value: TvSettings['music']; onChange: (next: TvSettings['music']) => void }) {
+// Por qué el tablero no pudo reproducir una canción (código de error del reproductor de YouTube).
+function songFailure(code: number) {
+  if (code === 101 || code === 150) return 'El dueño del video no permite verlo fuera de YouTube: el tablero la salta. Cambia el enlace por otro video de la misma canción.';
+  if (code === 100) return 'El video ya no existe o es privado: el tablero la salta.';
+  if (code === 2) return 'El enlace no es válido: el tablero la salta.';
+  return 'El tablero no pudo reproducirla y la saltó.';
+}
+
+function MusicSection({ value, onChange, onJump }: { value: TvSettings['music']; onChange: (next: TvSettings['music']) => void; onJump: () => void }) {
+  const [live, setLive] = useState<{ id: string | null; failed: Array<{ id: string; code: number }> }>({ id: null, failed: [] });
+  const [asked, setAsked] = useState('');
+  useEffect(() => {
+    let alive = true;
+    const pull = () => { void apiFetch<{ id: string | null; failed: Array<{ id: string; code: number }> }>('/dashboard/tv/music/now').then((data) => { if (alive) setLive(data); }).catch(() => {}); };
+    pull();
+    const timer = window.setInterval(pull, 5000);
+    return () => { alive = false; window.clearInterval(timer); };
+  }, []);
+  const play = async (id: string) => {
+    try {
+      await apiFetch('/dashboard/tv/music/play', { method: 'POST', body: JSON.stringify({ id }) });
+      setAsked(id);
+      setNote('');
+      onJump();
+    } catch (err) {
+      setNote(err instanceof Error ? err.message : 'No se pudo pedir la canción');
+    }
+  };
+
   const [link, setLink] = useState('');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
@@ -1063,17 +1129,24 @@ function MusicSection({ value, onChange }: { value: TvSettings['music']; onChang
       {value.items.map((song, index) => (
         <div className="tv-song" key={song.id}>
           <img src={youtubeThumb(song.id)} alt="" />
-          <div><strong>{song.title || `Video ${song.id}`}</strong><span>{index + 1} de {value.items.length}</span></div>
+          <div>
+            <strong>{song.title || `Video ${song.id}`}</strong>
+            {live.id === song.id
+              ? <span className="tv-song-now"><span className="tv-eq" aria-hidden="true"><i /><i /><i /><i /><i /></span>Sonando ahora</span>
+              : <span>{asked === song.id ? 'Pedida al tablero: empieza en unos segundos' : `${index + 1} de ${value.items.length}`}</span>}
+            {live.failed.filter((item) => item.id === song.id).map((item) => <span className="tv-song-bad" key="bad">{songFailure(item.code)}</span>)}
+          </div>
+          {live.id !== song.id && <button type="button" className="tv-button tv-button-soft" aria-label={`Reproducir ahora ${song.title || song.id}`} onClick={() => void play(song.id)}>Reproducir</button>}
           {index > 0 && <button type="button" className="tv-button tv-button-soft" aria-label={`Subir ${song.title || song.id}`} onClick={() => move(index)}>Subir</button>}
           <button type="button" className="tv-button tv-button-ghost" onClick={() => onChange({ ...value, items: value.items.filter((item) => item.id !== song.id) })}>Quitar</button>
         </div>
       ))}
-      <p className="tv-hint">{value.items.length ? 'Suenan en este orden y al terminar la lista vuelve a empezar. Con una sola canción, se repite.' : 'Agrega uno o varios enlaces. Suenan en orden y la lista se repite sola.'} La música baja sola cuando se escucha el audio o el video de un cliente, y solo suena donde el sonido del tablero está activo. Recuerda pulsar «Guardar».</p>
+      <p className="tv-hint">{value.items.length ? 'Suenan en este orden y al terminar la lista vuelve a empezar. Con una sola canción, se repite.' : 'Agrega uno o varios enlaces. Suenan en orden y la lista se repite sola.'} La música baja sola cuando se escucha el audio o el video de un cliente, y solo suena donde el sonido del tablero está activo. «Reproducir» salta a esa canción en el tablero y luego sigue la lista (solo con canciones ya guardadas). Recuerda pulsar «Guardar».</p>
     </fieldset>
   );
 }
 
-function SettingsDrawer({ current, onClose, onSaved }: { current: TvSettings; onClose: () => void; onSaved: () => void }) {
+function SettingsDrawer({ current, onClose, onSaved, onJump }: { current: TvSettings; onClose: () => void; onSaved: () => void; onJump: () => void }) {
   const [draft, setDraft] = useState<TvSettings>(current);
   const [options, setOptions] = useState<{ instances: Array<{ id: string; name: string }>; departments: Array<{ id: string; name: string }> }>({ instances: [], departments: [] });
   const [saving, setSaving] = useState(false);
@@ -1153,7 +1226,7 @@ function SettingsDrawer({ current, onClose, onSaved }: { current: TvSettings; on
             <label>Duración máxima (segundos)<input type="number" min={5} max={180} value={videos.maxSeconds} onChange={(event) => set({ videos: { ...videos, maxSeconds: number(event.target.value, 30) } })} /></label>
             <p className="tv-hint">Se cierra al terminar o al llegar a la duración máxima. Suena con el volumen de los avisos; en silencio si en ese momento se escucha un audio.</p>
           </fieldset>
-          <MusicSection value={music} onChange={(next) => set({ music: next })} />
+          <MusicSection value={music} onChange={(next) => set({ music: next })} onJump={onJump} />
 
           <fieldset>
             <legend>Sala de espera</legend>

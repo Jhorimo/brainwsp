@@ -55,6 +55,19 @@ export class TvController {
 
   constructor(private readonly prisma: PrismaService, private readonly storage: StorageService) {}
 
+  // Estado de la música por empresa, en memoria: qué canción suena en el televisor, cuáles no
+  // pudo reproducir y el último «reproducir esta ahora» pedido desde Ajustes. Es efímero a
+  // propósito (se pierde en un reinicio del API y el televisor lo vuelve a informar).
+  private readonly musicState = new Map<string, { id: string | null; at: number; failed: Map<string, number>; jump: { id: string; at: number } | null }>();
+  private musicOf(companyId: string) {
+    let state = this.musicState.get(companyId);
+    if (!state) { state = { id: null, at: 0, failed: new Map(), jump: null }; this.musicState.set(companyId, state); }
+    return state;
+  }
+  private musicJumpOf(companyId: string) {
+    return this.musicState.get(companyId)?.jump ?? null;
+  }
+
   private async settingsOf(companyId: string) {
     const company = await this.prisma.company.findUnique({ where: { id: companyId }, select: { name: true, tvSettings: true } });
     return { companyName: company?.name ?? '', settings: normalizeTvSettings(company?.tvSettings) };
@@ -78,6 +91,45 @@ export class TvController {
     const settings = normalizeTvSettings(body);
     await this.prisma.company.update({ where: { id: user.companyId }, data: { tvSettings: settings as unknown as Prisma.InputJsonValue } });
     return { settings };
+  }
+
+  // El tablero avisa qué canción empezó a sonar o cuál no pudo reproducir (`code` = el error
+  // del reproductor de YouTube; 0 = nunca arrancó).
+  @Post('music/now')
+  @AllowTvDevice()
+  musicReport(@CurrentUser() user: JwtUser, @Body() body: { id?: unknown; failed?: unknown; code?: unknown }) {
+    const state = this.musicOf(user.companyId);
+    const valid = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{11}$/.test(value);
+    if (valid(body?.failed)) {
+      if (state.failed.size < 60 || state.failed.has(body.failed)) state.failed.set(body.failed, typeof body.code === 'number' ? body.code : 0);
+    } else if (valid(body?.id)) {
+      state.id = body.id;
+      state.at = Date.now();
+      state.failed.delete(body.id);
+    } else {
+      state.id = null;
+    }
+    return { ok: true };
+  }
+
+  @Get('music/now')
+  musicNow(@CurrentUser() user: JwtUser) {
+    const state = this.musicOf(user.companyId);
+    // Sin noticias en 15 minutos (ninguna canción dura tanto): ya no hay tablero sonando.
+    const fresh = state.id && Date.now() - state.at < 15 * 60_000;
+    return { id: fresh ? state.id : null, failed: [...state.failed].map(([id, code]) => ({ id, code })) };
+  }
+
+  // «Reproducir esta ahora» desde Ajustes: los tableros saltan a esa canción y siguen la lista.
+  @Post('music/play')
+  @Roles(UserRole.OWNER, UserRole.ADMIN)
+  async musicPlay(@CurrentUser() user: JwtUser, @Body() body: { id?: unknown }) {
+    const { settings } = await this.settingsOf(user.companyId);
+    const id = typeof body?.id === 'string' ? body.id : '';
+    if (!settings.music.items.some((song) => song.id === id)) throw new BadRequestException('Guarda la lista antes de reproducir esa canción');
+    const state = this.musicOf(user.companyId);
+    state.jump = { id, at: Date.now() };
+    return { jump: state.jump };
   }
 
   // Vista previa de un chat (al pasar el cursor sobre una tarjeta): solo los últimos mensajes,
@@ -190,6 +242,7 @@ export class TvController {
     return {
       now: (rows[rows.length - 1]?.createdAt ?? (parsed && since === parsed ? parsed : now)).toISOString(),
       events: rows.map(({ conversation, mediaUrl, createdAt, ...message }) => ({ message: { ...message, mediaUrl: mediaUrl ? '1' : null }, conversation })),
+      musicJump: this.musicJumpOf(user.companyId),
     };
   }
 
@@ -406,6 +459,7 @@ export class TvController {
       serverTime: now.toISOString(),
       companyName,
       settings,
+      musicJump: this.musicJumpOf(companyId),
       kpis: {
         waiting: inWindow.length,
         longestSince: (urgent[0] ?? pending[0] ?? recent[recent.length - 1])?.since.toISOString() ?? null,

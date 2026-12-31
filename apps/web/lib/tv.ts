@@ -21,6 +21,7 @@ export type TvSettings = {
 };
 
 export type TvSong = { id: string; title: string };
+export type TvMusicJump = { id: string; at: number };
 
 export type TvWaiting = {
   id: string; instanceId: string; departmentId: string | null; name: string | null; phone: string | null; avatarUrl: string | null;
@@ -50,6 +51,7 @@ export function featuredMedia(messages: TvChatPreview['messages']) {
 export type TvBoard = {
   serverTime: string;
   companyName: string;
+  musicJump?: TvMusicJump | null;
   settings: TvSettings;
   kpis: { waiting: number; longestSince: string | null; unassigned: number; attending: number; askedToday: number; answeredOfAsked: number; firstReplySeconds: number | null; backlog: number; attendedToday: number; newChatsToday: number; inboundToday: number; outboundToday: number };
   waiting: TvWaiting[];

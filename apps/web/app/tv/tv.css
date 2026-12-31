@@ -268,6 +268,11 @@
 .tv-song strong { display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tv-song span { font-size: 12px; color: #5a6781; }
 .tv-song .tv-button { padding: 7px 12px; font-size: 13px; margin-left: 6px; }
+.tv-song div span { display: block; }
+.tv-song span.tv-song-now { display: flex; align-items: center; color: #14805b; font-weight: 700; }
+.tv-song-now .tv-eq { height: 14px; margin-right: 8px; }
+.tv-song-now .tv-eq i { width: 3px; margin-right: 2px; background: #14805b; }
+.tv-song span.tv-song-bad { color: #a82a32; margin-top: 2px; white-space: normal; }
 
 /* Televisor recién abierto: pregunta por sonido y pantalla completa. */
 .tv-start { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 9; display: flex; align-items: center; justify-content: center; background: rgba(3,14,35,.5); animation: tv-veil-in .25s ease-out; }

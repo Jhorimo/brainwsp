@@ -60,6 +60,11 @@ export async function tvDeviceFetch<T>(path: string): Promise<T> {
   return response.json() as Promise<T>;
 }
 
+// Aviso del televisor al servidor (qué canción suena). Si falla no importa: es informativo.
+export function tvDevicePost(path: string, body: unknown) {
+  void fetch(`${API_URL}${path}`, { method: 'POST', headers: { Authorization: `Bearer ${tvDeviceToken() ?? ''}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).catch(() => {});
+}
+
 export function tvImageUrl(messageId: string) {
   return `${API_URL}/dashboard/tv/image/${messageId}?token=${encodeURIComponent(tvDeviceToken() ?? '')}`;
 }
