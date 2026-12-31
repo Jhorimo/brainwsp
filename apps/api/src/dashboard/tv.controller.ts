@@ -9,7 +9,7 @@ import { streamMessageMedia } from '../media/stream-media';
 import { StorageService } from '../storage/storage.service';
 import type { JwtUser } from '../common/types/jwt-user';
 import { PrismaService } from '../prisma/prisma.service';
-import { AllowTvDevice, TvAccessGuard } from './tv-access.guard';
+import { AllowTvDevice, TV_DEVICE_ROLE, TvAccessGuard } from './tv-access.guard';
 import { cleanCode, TV_DEVICE_TTL_DAYS, TV_MAX_DEVICES } from './tv-device';
 import { normalizeTvSettings, type TvSettings } from './tv-settings';
 
@@ -89,6 +89,8 @@ export class TvController {
   @Roles(UserRole.OWNER, UserRole.ADMIN)
   async saveSettings(@CurrentUser() user: JwtUser, @Body() body: unknown) {
     const settings = normalizeTvSettings(body);
+    // El permiso de música de cada televisor no viaja en este formulario: se conserva el guardado.
+    settings.musicOffDevices = (await this.settingsOf(user.companyId)).settings.musicOffDevices;
     await this.prisma.company.update({ where: { id: user.companyId }, data: { tvSettings: settings as unknown as Prisma.InputJsonValue } });
     return { settings };
   }
@@ -180,7 +182,28 @@ export class TvController {
       select: { id: true, name: true, approvedAt: true, expiresAt: true, lastSeenAt: true },
       orderBy: { approvedAt: 'desc' },
     });
-    return { devices: rows };
+    const off = (await this.settingsOf(user.companyId)).settings.musicOffDevices;
+    return { devices: rows.map((row) => ({ ...row, music: !off.includes(row.id) })) };
+  }
+
+  // Permite o quita la música en un televisor. La lista guarda solo los que NO la tienen, y se
+  // limpia de televisores que ya no están conectados.
+  private async setDeviceMusic(companyId: string, deviceId: string, allowed: boolean) {
+    const { settings } = await this.settingsOf(companyId);
+    const active = await this.prisma.tvDevice.findMany({ where: { companyId, status: 'ACTIVE' }, select: { id: true } });
+    const off = new Set(settings.musicOffDevices.filter((id) => active.some((device) => device.id === id)));
+    if (allowed) off.delete(deviceId); else off.add(deviceId);
+    settings.musicOffDevices = [...off];
+    await this.prisma.company.update({ where: { id: companyId }, data: { tvSettings: settings as unknown as Prisma.InputJsonValue } });
+  }
+
+  @Put('devices/:id/music')
+  @Roles(UserRole.OWNER, UserRole.ADMIN)
+  async deviceMusic(@CurrentUser() user: JwtUser, @Param('id') id: string, @Body() body: { allowed?: unknown }) {
+    const device = await this.prisma.tvDevice.findFirst({ where: { id, companyId: user.companyId, status: 'ACTIVE' }, select: { id: true } });
+    if (!device) throw new NotFoundException('Ese televisor ya no está conectado.');
+    await this.setDeviceMusic(user.companyId, device.id, body?.allowed !== false);
+    return this.devices(user);
   }
 
   // Aprueba el código que muestra el televisor: desde aquí ese aparato ve el tablero de
@@ -196,14 +219,18 @@ export class TvController {
     const active = await this.prisma.tvDevice.count({ where: { companyId: user.companyId, status: 'ACTIVE', expiresAt: { gt: now } } });
     if (active >= TV_MAX_DEVICES) throw new ForbiddenException(`Ya hay ${TV_MAX_DEVICES} televisores conectados. Desconecta uno primero.`);
     // updateMany con el estado en la condición: dos aprobaciones del mismo código no pueden ganar las dos.
+    const pending = await this.prisma.tvDevice.findFirst({ where: { code, status: 'PENDING', codeExpiresAt: { gt: now } }, select: { id: true } });
+    if (!pending) throw new NotFoundException('Ese código no existe o ya venció. Mira el que aparece ahora en el televisor.');
     const result = await this.prisma.tvDevice.updateMany({
-      where: { code, status: 'PENDING', codeExpiresAt: { gt: now } },
+      where: { id: pending.id, code, status: 'PENDING', codeExpiresAt: { gt: now } },
       data: {
         status: 'ACTIVE', companyId: user.companyId, name: name || 'Televisor', code: null, codeExpiresAt: null,
         approvedById: user.sub, approvedAt: now, expiresAt: new Date(now.getTime() + TV_DEVICE_TTL_DAYS * 24 * 3600_000),
       },
     });
     if (result.count === 0) throw new NotFoundException('Ese código no existe o ya venció. Mira el que aparece ahora en el televisor.');
+    // Sin permiso de música, ese televisor nunca recibe la lista de canciones.
+    await this.setDeviceMusic(user.companyId, pending.id, raw.music !== false);
     return this.devices(user);
   }
 
@@ -313,7 +340,11 @@ export class TvController {
   @AllowTvDevice()
   async board(@CurrentUser() user: JwtUser, @Query('from') from?: string) {
     const companyId = user.companyId;
-    const { companyName, settings } = await this.settingsOf(companyId);
+    const { companyName, settings: stored } = await this.settingsOf(companyId);
+    // Televisor sin permiso de música: recibe los ajustes sin canciones, como si no existieran.
+    const settings = (user.role as string) === TV_DEVICE_ROLE && stored.musicOffDevices.includes(user.sub)
+      ? { ...stored, music: { ...stored.music, enabled: false, items: [] } }
+      : stored;
     const now = new Date();
     const parsed = from ? new Date(from) : null;
     const dayStart = parsed && !Number.isNaN(parsed.getTime()) && now.getTime() - parsed.getTime() < 48 * 3600_000 && parsed <= now

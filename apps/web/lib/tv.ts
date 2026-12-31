@@ -16,6 +16,7 @@ export type TvSettings = {
   images: { autoShow: boolean; seconds: number };
   videos: { autoShow: boolean; maxSeconds: number };
   music: { enabled: boolean; volume: number; intro: boolean; items: TvSong[] };
+  musicOffDevices?: string[];
   privacy: { hideText: boolean; maskPhone: boolean };
   rotation: { enabled: boolean; seconds: number; views: TvView[] };
 };

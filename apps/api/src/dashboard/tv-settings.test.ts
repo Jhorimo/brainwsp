@@ -39,3 +39,9 @@ test('la música guarda solo videos de YouTube válidos, sin repetir', () => {
   assert.deepEqual(s.music, { enabled: true, volume: 1, intro: true, items: [{ id: 'dQw4w9WgXcQ', title: 'Una canción' }, { id: 'aaaaaaaaaa_', title: '' }] });
   assert.deepEqual(normalizeTvSettings({}).music, { enabled: false, volume: 0.4, intro: true, items: [] });
 });
+
+test('los televisores sin música se guardan como ids válidos', () => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  assert.deepEqual(normalizeTvSettings({ musicOffDevices: [id, id, 'x', 5] }).musicOffDevices, [id]);
+  assert.deepEqual(normalizeTvSettings({}).musicOffDevices, []);
+});

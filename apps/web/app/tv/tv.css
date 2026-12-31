@@ -153,7 +153,7 @@
 
 /* Ajustes: panel normal del navegador, fuera del lienzo escalado. */
 .tv-drawer-backdrop { position: fixed; inset: 0; background: rgba(3,14,35,.56); display: flex; justify-content: flex-end; z-index: 10; }
-.tv-drawer { width: min(460px, 100vw); height: 100%; background: #fff; color: #172033; display: flex; flex-direction: column; }
+.tv-drawer { width: min(520px, 100vw); height: 100%; background: #fff; color: #172033; display: flex; flex-direction: column; }
 .tv-drawer-head { display: flex; align-items: center; justify-content: space-between; padding: 16px 20px; border-bottom: 1px solid #e7ebf2; }
 .tv-drawer-head h2 { font-size: 20px; }
 .tv-drawer-body { flex: 1; overflow-y: auto; padding: 8px 20px 20px; }
@@ -218,8 +218,11 @@
 .tv-connect-login { font-size: 20px; color: #a9c4ff; }
 .tv-two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .tv-hint-ok { color: #14805b; font-weight: 600; } .tv-hint-bad { color: #a82a32; font-weight: 600; }
-.tv-device { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid #e7ebf2; border-radius: 10px; }
+.tv-device { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border: 1px solid #e7ebf2; border-radius: 10px; }
 .tv-device strong { display: block; font-size: 15px; } .tv-device span { font-size: 13px; color: #5a6781; }
+.tv-device > div { flex: 1 1 150px; min-width: 0; }
+.tv-device strong, .tv-device span { overflow-wrap: anywhere; }
+.tv-device-music { flex: none; font-size: 14px; white-space: nowrap; }
 .tv-button-ghost { background: #fff; color: #a82a32; border: 1px solid #f0c9cc; padding: 8px 14px; font-size: 14px; }
 
 /* Foto recién llegada, en grande unos segundos. */
@@ -261,18 +264,23 @@
 .tv-music-card .tv-eq i { background: #e4007c; }
 .tv-music-card strong { display: block; margin-top: 14px; font-size: 44px; font-weight: 800; line-height: 1.15; max-height: 102px; overflow: hidden; }
 .tv-inline { display: flex; align-items: center; }
-.tv-inline input { flex: 1; min-width: 0; margin-right: 8px; }
-.tv-song { display: flex; align-items: center; padding: 8px 10px; border: 1px solid #e7ebf2; border-radius: 10px; }
-.tv-song img { flex: none; width: 64px; height: 36px; border-radius: 6px; object-fit: cover; margin-right: 10px; background: #000; }
-.tv-song div { flex: 1; min-width: 0; margin-right: 8px; }
-.tv-song strong { display: block; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.tv-song span { font-size: 12px; color: #5a6781; }
-.tv-song .tv-button { padding: 7px 12px; font-size: 13px; margin-left: 6px; }
-.tv-song div span { display: block; }
-.tv-song span.tv-song-now { display: flex; align-items: center; color: #14805b; font-weight: 700; }
+.tv-inline input { flex: 1; min-width: 0; }
+.tv-inline .tv-button { flex: none; }
+/* Fila de canción: miniatura + texto, y los botones en su propia línea para que nunca se
+   salgan del panel, por angosto que sea. */
+.tv-song { display: flex; align-items: flex-start; padding: 10px; border: 1px solid #e7ebf2; border-radius: 12px; }
+.tv-song-playing { border-color: #9fd8c0; background: #f1fbf6; }
+.tv-song img { flex: none; width: 80px; height: 45px; border-radius: 6px; object-fit: cover; margin-right: 12px; background: #000; }
+.tv-song-main { flex: 1; min-width: 0; }
+.tv-song-main strong { display: block; font-size: 14px; line-height: 1.3; max-height: 2.6em; overflow: hidden; word-break: break-word; }
+.tv-song-status, .tv-song-now, .tv-song-bad { font-size: 12px; margin-top: 3px; }
+.tv-song-status { color: #5a6781; }
+.tv-song-now { display: flex; align-items: center; color: #14805b; font-weight: 700; }
 .tv-song-now .tv-eq { height: 14px; margin-right: 8px; }
 .tv-song-now .tv-eq i { width: 3px; margin-right: 2px; background: #14805b; }
-.tv-song span.tv-song-bad { color: #a82a32; margin-top: 2px; white-space: normal; }
+.tv-song-bad { color: #a82a32; line-height: 1.35; }
+.tv-song-actions { display: flex; flex-wrap: wrap; margin-top: 2px; }
+.tv-song-actions .tv-button { padding: 6px 12px; font-size: 13px; margin: 6px 6px 0 0; }
 
 /* Televisor recién abierto: pregunta por sonido y pantalla completa. */
 .tv-start { position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: 9; display: flex; align-items: center; justify-content: center; background: rgba(3,14,35,.5); animation: tv-veil-in .25s ease-out; }

@@ -1005,13 +1005,14 @@ function Pairing({ stageStyle, onApproved }: { stageStyle: React.CSSProperties; 
   );
 }
 
-type TvDeviceRow = { id: string; name: string | null; approvedAt: string | null; expiresAt: string | null; lastSeenAt: string | null };
+type TvDeviceRow = { id: string; name: string | null; approvedAt: string | null; expiresAt: string | null; lastSeenAt: string | null; music?: boolean };
 
 // Televisores conectados con código: se aprueban y se desconectan desde aquí.
 function DevicesSection() {
   const [devices, setDevices] = useState<TvDeviceRow[]>([]);
   const [code, setCode] = useState('');
   const [name, setName] = useState('');
+  const [allowMusic, setAllowMusic] = useState(true);
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -1032,7 +1033,7 @@ function DevicesSection() {
     }
   };
   const connect = () => run(async () => {
-    const data = await apiFetch<{ devices: TvDeviceRow[] }>('/dashboard/tv/devices/approve', { method: 'POST', body: JSON.stringify({ code, name }) });
+    const data = await apiFetch<{ devices: TvDeviceRow[] }>('/dashboard/tv/devices/approve', { method: 'POST', body: JSON.stringify({ code, name, music: allowMusic }) });
     setCode('');
     setName('');
     return data;
@@ -1051,11 +1052,13 @@ function DevicesSection() {
         <label>Código del televisor<input type="text" inputMode="numeric" autoComplete="off" maxLength={7} placeholder="000 000" value={code} onChange={(event) => setCode(event.target.value.replace(/[^\d ]/g, ''))} /></label>
         <label>Nombre (opcional)<input type="text" maxLength={60} placeholder="TV de soporte" value={name} onChange={(event) => setName(event.target.value)} /></label>
       </div>
+      <label className="tv-check"><input type="checkbox" checked={allowMusic} onChange={(event) => setAllowMusic(event.target.checked)} />Permitir la música en este televisor</label>
       <button type="button" className="tv-button" disabled={busy || code.replace(/\D/g, '').length !== 6} onClick={() => void connect()}>Conectar</button>
       {note && <p className={note.ok ? 'tv-hint tv-hint-ok' : 'tv-hint tv-hint-bad'} role="status">{note.text}</p>}
       {devices.map((device) => (
         <div className="tv-device" key={device.id}>
           <div><strong>{device.name || 'Televisor'}</strong><span>{seen(device.lastSeenAt)}{device.expiresAt ? ` · vence el ${new Date(device.expiresAt).toLocaleDateString('es-PE', { day: 'numeric', month: 'short' })}` : ''}</span></div>
+          <label className="tv-check tv-device-music"><input type="checkbox" disabled={busy} checked={device.music !== false} onChange={(event) => { const allowed = event.target.checked; void run(() => apiFetch<{ devices: TvDeviceRow[] }>(`/dashboard/tv/devices/${device.id}/music`, { method: 'PUT', body: JSON.stringify({ allowed }) }), allowed ? 'Ese televisor ya puede poner música.' : 'Ese televisor ya no pondrá música.'); }} />Música</label>
           <button type="button" className="tv-button tv-button-ghost" disabled={busy} onClick={() => void run(() => apiFetch<{ devices: TvDeviceRow[] }>(`/dashboard/tv/devices/${device.id}`, { method: 'DELETE' }), 'Televisor desconectado.')}>Desconectar</button>
         </div>
       ))}
@@ -1121,24 +1124,26 @@ function MusicSection({ value, onChange, onJump }: { value: TvSettings['music'];
       <label className="tv-check"><input type="checkbox" checked={value.intro} onChange={(event) => onChange({ ...value, intro: event.target.checked })} />Mostrar en grande cada canción que empieza</label>
       <label>Enlace de YouTube
         <span className="tv-inline">
-          <input value={link} placeholder="https://www.youtube.com/watch?v=…" onChange={(event) => setLink(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void add(); } }} />
+          <input type="text" value={link} placeholder="https://www.youtube.com/watch?v=…" onChange={(event) => setLink(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void add(); } }} />
           <button type="button" className="tv-button tv-button-soft" disabled={busy || !link.trim()} onClick={() => void add()}>{busy ? 'Buscando…' : 'Agregar'}</button>
         </span>
       </label>
       {note && <p className="tv-hint tv-hint-bad">{note}</p>}
       {value.items.map((song, index) => (
-        <div className="tv-song" key={song.id}>
+        <div className={`tv-song${live.id === song.id ? ' tv-song-playing' : ''}`} key={song.id}>
           <img src={youtubeThumb(song.id)} alt="" />
-          <div>
+          <div className="tv-song-main">
             <strong>{song.title || `Video ${song.id}`}</strong>
             {live.id === song.id
-              ? <span className="tv-song-now"><span className="tv-eq" aria-hidden="true"><i /><i /><i /><i /><i /></span>Sonando ahora</span>
-              : <span>{asked === song.id ? 'Pedida al tablero: empieza en unos segundos' : `${index + 1} de ${value.items.length}`}</span>}
-            {live.failed.filter((item) => item.id === song.id).map((item) => <span className="tv-song-bad" key="bad">{songFailure(item.code)}</span>)}
+              ? <p className="tv-song-now"><span className="tv-eq" aria-hidden="true"><i /><i /><i /><i /><i /></span>Sonando ahora</p>
+              : <p className="tv-song-status">{asked === song.id ? 'Pedida al tablero: empieza en unos segundos' : `${index + 1} de ${value.items.length}`}</p>}
+            {live.failed.filter((item) => item.id === song.id).map((item) => <p className="tv-song-bad" key="bad">{songFailure(item.code)}</p>)}
+            <div className="tv-song-actions">
+              {live.id !== song.id && <button type="button" className="tv-button tv-button-soft" aria-label={`Reproducir ahora ${song.title || song.id}`} onClick={() => void play(song.id)}>Reproducir</button>}
+              {index > 0 && <button type="button" className="tv-button tv-button-soft" aria-label={`Subir ${song.title || song.id}`} onClick={() => move(index)}>Subir</button>}
+              <button type="button" className="tv-button tv-button-ghost" aria-label={`Quitar ${song.title || song.id}`} onClick={() => onChange({ ...value, items: value.items.filter((item) => item.id !== song.id) })}>Quitar</button>
+            </div>
           </div>
-          {live.id !== song.id && <button type="button" className="tv-button tv-button-soft" aria-label={`Reproducir ahora ${song.title || song.id}`} onClick={() => void play(song.id)}>Reproducir</button>}
-          {index > 0 && <button type="button" className="tv-button tv-button-soft" aria-label={`Subir ${song.title || song.id}`} onClick={() => move(index)}>Subir</button>}
-          <button type="button" className="tv-button tv-button-ghost" onClick={() => onChange({ ...value, items: value.items.filter((item) => item.id !== song.id) })}>Quitar</button>
         </div>
       ))}
       <p className="tv-hint">{value.items.length ? 'Suenan en este orden y al terminar la lista vuelve a empezar. Con una sola canción, se repite.' : 'Agrega uno o varios enlaces. Suenan en orden y la lista se repite sola.'} La música baja sola cuando se escucha el audio o el video de un cliente, y solo suena donde el sonido del tablero está activo. «Reproducir» salta a esa canción en el tablero y luego sigue la lista (solo con canciones ya guardadas). Recuerda pulsar «Guardar».</p>
